@@ -30,6 +30,7 @@ MAX_ARCHIVE_ENTRIES = 20_000
 MAX_UNPACKED_BYTES = 1_000_000_000
 MAX_COMPRESSED_BYTES = 2_000_000_000
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9._-]+$")
+_LOCAL_PLUGIN_ID = re.compile(r"^local-[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
 def default_plugin_directory(system: str | None = None) -> Path:
@@ -423,8 +424,11 @@ class PluginInstaller:
 
     @staticmethod
     def _validate_plugin_id(plugin_id: str) -> None:
-        if not plugin_id.isdecimal():
-            raise InstallError("Plugin IDs must be numeric OBS forum resource IDs.")
+        if not plugin_id.isdecimal() and not _LOCAL_PLUGIN_ID.fullmatch(plugin_id):
+            raise InstallError(
+                "Plugin IDs must be numeric OBS forum resource IDs or safe local IDs "
+                "beginning with 'local-'."
+            )
 
     def _save_record(self, record: InstallRecord) -> None:
         records = self.list_installed()

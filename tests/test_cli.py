@@ -233,6 +233,108 @@ def test_installed_command_reads_the_separate_manifest_and_global_options_parse(
     assert "example.tar.gz" in output
 
 
+def test_local_archive_install_update_and_uninstall_are_manager_tracked(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "obs-plugins"
+    first_archive = tmp_path / "local-plugin-1.tar.gz"
+    second_archive = tmp_path / "local-plugin-2.tar.gz"
+    first_archive.write_bytes(_plugin_package(b"version one"))
+    second_archive.write_bytes(_plugin_package(b"version two"))
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "install-archive",
+                str(first_archive),
+                "--name",
+                "Local Plugin",
+                "--version",
+                "1.0",
+                "--plugin-dir",
+                str(plugin_root),
+            ]
+        )
+        == 0
+    )
+    installed_binary = plugin_root / "local-plugin/bin/64bit/example-plugin.so"
+    assert installed_binary.read_bytes() == b"version one"
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "install-archive",
+                str(second_archive),
+                "--name",
+                "Local Plugin",
+                "--version",
+                "2.0",
+                "--update",
+                "--plugin-dir",
+                str(plugin_root),
+            ]
+        )
+        == 0
+    )
+    assert installed_binary.read_bytes() == b"version two"
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "installed",
+                "--plugin-dir",
+                str(plugin_root),
+            ]
+        )
+        == 0
+    )
+    assert "Local Plugin 2.0 (ID: local-local-plugin)" in capsys.readouterr().out
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "uninstall",
+                "Local Plugin",
+                "--plugin-dir",
+                str(plugin_root),
+            ]
+        )
+        == 0
+    )
+    assert not (plugin_root / "local-plugin").exists()
+    assert InstallManifestStore(plugin_root / ".obs-plugin-manager.json").load() == {}
+
+
+def test_local_archive_requires_a_local_plugin_id(tmp_path: Path, capsys) -> None:
+    result = main(
+        [
+            "--config",
+            str(tmp_path / "manager.json"),
+            "install-archive",
+            str(tmp_path / "unused.tar.gz"),
+            "--name",
+            "Local Plugin",
+            "--plugin-id",
+            "123",
+            "--plugin-dir",
+            str(tmp_path / "obs-plugins"),
+        ]
+    )
+
+    assert result == 1
+    assert "must begin with 'local-'" in capsys.readouterr().err
+
+
 def test_version_option_prints_package_version(capsys) -> None:
     with pytest.raises(SystemExit, match="0"):
         main(["--version"])

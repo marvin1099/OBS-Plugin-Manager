@@ -150,6 +150,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="resolve and show the install plan without downloading or changing files",
     )
 
+    install_archive_parser = commands.add_parser(
+        "install-archive",
+        help="install a local plugin archive and track it with a local manager ID",
+    )
+    install_archive_parser.add_argument(
+        "archive", type=Path, help="path to a supported plugin archive"
+    )
+    install_archive_parser.add_argument("--name", required=True, help="plugin name to track")
+    install_archive_parser.add_argument(
+        "--plugin-id",
+        help="stable local ID (default: local- plus a slug derived from --name)",
+    )
+    install_archive_parser.add_argument("--version", help="version label to record")
+    install_archive_parser.add_argument(
+        "--update",
+        action="store_true",
+        help="update an already tracked local plugin from this archive",
+    )
+    install_archive_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="replace locally modified managed files (only with --update)",
+    )
+    install_archive_parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the OBS user plugin directory",
+    )
+    install_archive_parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the install manifest path",
+    )
+
     update_parser = commands.add_parser(
         "update",
         help="update one manager-installed plugin, or all when no plugin is specified",
@@ -390,6 +426,39 @@ def main(
                 forum,
                 args,
             )
+        elif args.command == "install-archive":
+            if args.force and not args.update:
+                raise InstallError("--force is only valid with --update.")
+            plugin_id = args.plugin_id or _local_plugin_id(args.name)
+            if not plugin_id.startswith("local-"):
+                raise InstallError("Local archive IDs must begin with 'local-'.")
+            plugin = Plugin(plugin_id, args.name, "")
+            installer = _make_installer(store, args)
+            already_installed = plugin_id in installer.list_installed()
+            if already_installed and not args.update:
+                raise InstallError(
+                    f"{args.name} is already managed as installed; pass --update to replace it."
+                )
+            if not already_installed and args.update:
+                raise InstallError(f"{args.name} is not managed as installed; omit --update.")
+            if args.update:
+                record = installer.update(
+                    plugin,
+                    args.archive,
+                    version=args.version,
+                    force=args.force,
+                )
+                verb = "Updated"
+            else:
+                record = installer.install(plugin, args.archive, version=args.version)
+                verb = "Installed"
+            print(
+                f"{verb} {record.title} {record.version or '(version unknown)'} from local archive."
+            )
+            print(f"  ID: {record.plugin_id}")
+            print(f"  Artifact: {record.artifact_name}")
+            print(f"  Location: {Path(record.plugin_root) / record.directory}")
+            print(f"  SHA-256: {record.artifact_sha256}")
         elif args.command == "update":
             installer = _make_installer(store, args)
             records = installer.list_installed()
@@ -419,6 +488,12 @@ def main(
             for plugin_id, record in sorted(
                 records.items(), key=lambda pair: (pair[1].title.casefold(), pair[0])
             ):
+                if plugin_id.startswith("local-"):
+                    print(
+                        f"Skipping {record.title}: locally imported archives have no catalog "
+                        "release source; use install-archive --update with a new archive."
+                    )
+                    continue
                 plugin = catalog.plugins.get(plugin_id)
                 if plugin is None:
                     failures += 1
@@ -560,6 +635,11 @@ def _positive_float(value: str) -> float:
     if result <= 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return result
+
+
+def _local_plugin_id(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:64].strip("-")
+    return f"local-{slug or 'plugin'}"
 
 
 def _make_installer(store: CatalogStore, args: argparse.Namespace) -> PluginInstaller:

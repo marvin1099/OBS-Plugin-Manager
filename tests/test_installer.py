@@ -74,6 +74,31 @@ def test_install_registers_plugin_and_places_files_in_obs_user_layout(tmp_path: 
     assert store.get_setting("installed_plugins") is None
 
 
+def test_install_accepts_safe_local_plugin_ids(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    package = tmp_path / "local-plugin.tar.gz"
+    _make_plugin_tarball(package)
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
+
+    record = installer.install(Plugin("local-test-plugin", "Test Plugin", ""), package)
+
+    assert installer.list_installed()["local-test-plugin"] == record
+    assert (plugin_root / record.directory / "bin/64bit/test-plugin.so").is_file()
+
+
+def test_install_rejects_unsafe_local_plugin_ids(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    package = tmp_path / "local-plugin.tar.gz"
+    _make_plugin_tarball(package)
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), tmp_path / "plugins")
+
+    with pytest.raises(InstallError, match="safe local IDs"):
+        installer.install(Plugin("local-../plugin", "Test Plugin", ""), package)
+
+
 def test_install_extracts_deb_data_without_running_package_scripts(tmp_path: Path) -> None:
     from obs_plugin_manager.installer import PluginInstaller
 

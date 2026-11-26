@@ -28,6 +28,7 @@ uv run obs-plugin-manager download "Audio Plugin"
 uv run obs-plugin-manager installed
 uv run obs-plugin-manager install "Audio Plugin" --dry-run
 uv run obs-plugin-manager install "Audio Plugin"
+uv run obs-plugin-manager install-archive ./plugin.tar.gz --name "Local Plugin" --version 1.2
 uv run obs-plugin-manager update 123
 uv run obs-plugin-manager update
 uv run obs-plugin-manager uninstall 123
@@ -79,6 +80,19 @@ The current implementation installs to the Linux per-user OBS plugin directory
 ZIP, TAR/TAR.GZ/TAR.XZ, and Debian packages that contain a recognizable 64-bit Linux OBS plugin
 layout. Debian package scripts are never run. Unsupported layouts fail without replacing an
 existing install.
+
+For a plugin that is not listed in the OBS resource catalog, `install-archive` imports a local
+archive through the same safe installer and records it under a `local-...` ID:
+
+```bash
+uv run obs-plugin-manager install-archive ./plugin.tar.gz --name "Local Plugin" --version 1.2
+uv run obs-plugin-manager install-archive ./plugin-update.tar.gz --name "Local Plugin" \
+  --version 1.3 --update
+```
+
+The command does not download or execute the archive. Local imports are listed and can be
+uninstalled normally; they are skipped by catalog-based `update` and must be updated with another
+local archive. Their archive SHA-256 is recorded in the install manifest.
 
 ```bash
 uv run obs-plugin-manager install "Scale To Sound"
