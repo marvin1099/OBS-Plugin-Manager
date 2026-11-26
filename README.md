@@ -1,11 +1,178 @@
-# OBS-Plungin-Manager
+# OBS Plugin Manager
 
-A cross platform obs plugin downloader and manager  
-**currently in development**  
-**DO NOT USE JET**  
+A cross-platform command-line tool for finding OBS Studio plugins and downloading release
+artifacts. The current installer supports Linux user plugin directories; it does not run OBS or
+execute plugin binaries.
 
-The currend function is:
-- Webscraping the obs plugin forums.
-- Caching the results.
-- Searching for online plugins.
-- The install or remove cli commands will just print the plugin id for now.
+## Development
+
+Requires Python 3.10 or newer and [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv sync
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+```
+
+Run directly with:
+
+```bash
+uv run obs-plugin-manager --help
+uv run obs-plugin-manager --version
+uv run obs-plugin-manager refresh
+uv run obs-plugin-manager search audio --sort stars
+uv run obs-plugin-manager show 123
+uv run obs-plugin-manager download 123
+uv run obs-plugin-manager download "Audio Plugin"
+uv run obs-plugin-manager installed
+uv run obs-plugin-manager install "Audio Plugin" --dry-run
+uv run obs-plugin-manager install "Audio Plugin"
+uv run obs-plugin-manager update 123
+uv run obs-plugin-manager update
+uv run obs-plugin-manager uninstall 123
+```
+
+The catalog cache and download-rule settings are stored in the platform's standard user
+configuration directory under `obs-plugin-manager/obs-plugin-manager.json`. Catalog commands
+refresh stale results automatically (one-hour cache); `--refresh` forces a refresh. If refresh
+fails during automatic refresh, the last good catalog is used with a warning. An explicit
+`--refresh` reports refresh failures. Pass `--config PATH` before the subcommand to use a different
+config file. A refresh that returns an empty or suspiciously small catalog is rejected so a partial
+parse does not replace a larger cached catalog.
+
+Common options include `--plugin-dir PATH`, `--state-file PATH`, and `--timeout SECONDS`. Global
+options go before the command; lifecycle commands also accept `--plugin-dir` and `--state-file`
+after the command.
+
+The cache reader can import the catalog from the previous single-file application's
+`online_cached_plugins` entry. Existing unrelated configuration keys are preserved when the new
+catalog is saved.
+
+## Downloading
+
+`download` reads the plugin's OBS resource page, detects its source repository, and resolves a
+compatible asset. Pass either its forum ID or a quoted plugin name. Name lookup tries an exact
+title, then a title prefix, then a substring; if several plugins match at the selected stage, the
+CLI asks you to choose one. GitHub repositories use the latest release assets first. If a plugin
+only has direct download links, a plugin-specific rule can provide them. When a repository has
+several equally suitable artifacts, the command lists them; select one with `--asset FILENAME` (or
+a filename glob). The default output is:
+
+```text
+<user config directory>/obs-plugin-manager/downloads/<plugin ID>/
+```
+
+Use `--output-dir PATH` to choose a different base directory. Downloads require HTTPS, are
+streamed to a temporary file, and are renamed into place only after completion. GitHub asset
+SHA-256 digests are checked when GitHub publishes one. Direct-download rules can optionally provide
+a SHA-256 digest as well. Missing published digests are reported but do not block downloads; a
+provided digest that does not match rejects the artifact. Web pages are rejected as downloads.
+
+The `download` command only saves the archive. Use `install` to validate and stage a supported
+package in the user plugin directory.
+
+## Installing, updating, and uninstalling
+
+The current implementation installs to the Linux per-user OBS plugin directory
+(`~/.config/obs-studio/plugins`, or `$XDG_CONFIG_HOME/obs-studio/plugins`). It accepts supported
+ZIP, TAR/TAR.GZ/TAR.XZ, and Debian packages that contain a recognizable 64-bit Linux OBS plugin
+layout. Debian package scripts are never run. Unsupported layouts fail without replacing an
+existing install.
+
+```bash
+uv run obs-plugin-manager install "Scale To Sound"
+uv run obs-plugin-manager installed
+uv run obs-plugin-manager update "Scale To Sound"
+uv run obs-plugin-manager update
+uv run obs-plugin-manager update "Scale To Sound" --force
+uv run obs-plugin-manager uninstall "Scale To Sound"
+uv run obs-plugin-manager uninstall "Scale To Sound" --force
+```
+
+Names are matched by exact title, then title prefix, then substring; when multiple plugins match,
+the command prompts for a choice on a terminal. Non-interactive ambiguity is reported with
+candidate IDs instead of prompting. `installed` lists manager-tracked versions, artifacts, and
+paths. `update` updates every managed plugin; pass an ID or name to update just one. `--dry-run`
+resolves and displays an install/update plan without downloading or changing files.
+The installer reports compatibility metadata from the OBS resource page. Use
+`--obs-version VERSION` to compare a plugin's stated minimum OBS version; this check is advisory and
+does not block installation.
+
+Install ownership is stored separately from the catalog in
+`<plugin directory>/.obs-plugin-manager.json` (override with `--state-file`). Older ownership
+records in the config file are migrated automatically. Each managed plugin directory also has an
+ownership marker; do not manually remove it if you want the manager to update or uninstall that
+plugin.
+
+Updates detect locally modified managed files and refuse to overwrite them unless `--force` is
+passed. Uninstall preserves modified files and reports them; `uninstall --force` removes those edits
+too. Untracked files or symlinks added inside a managed plugin directory cause update and uninstall
+to stop rather than delete them. Existing untracked plugin directories are never overwritten.
+
+## Download rules
+
+Rules handle platform-specific asset names and plugin exceptions. By default, the app reads the
+upstream JSON file at
+`https://codeberg.org/marvin1099/OBS-Plugin-Manager/raw/branch/data/obs-plugin-platforms.json`.
+Remote rules are cached for 24 hours. Change the source to either a local JSON file or an HTTPS URL:
+
+```bash
+uv run obs-plugin-manager rules-url
+uv run obs-plugin-manager rules-url ./data/obs-plugin-platforms.json
+uv run obs-plugin-manager rules-url https://example.org/my-plugin-rules.json
+uv run obs-plugin-manager rules-url --reset
+uv run obs-plugin-manager download 123 --refresh-rules
+```
+
+The current version-1 rule schema supports defaults, host rules, and per-resource-ID exceptions.
+Plugin rules override host rules, which override defaults:
+
+```json
+{
+  "schema_version": 1,
+  "defaults": {
+    "asset_patterns": {
+      "linux": ["*linux*{arch}*.zip", "*linux*.deb", "*.zip"]
+    },
+    "exclude_patterns": ["*source*.zip", "*source*.tar.*", "*debug*", "*.pdb"],
+    "allow_repository_files": false
+  },
+  "hosts": {
+    "github.com": { "provider": "github" }
+  },
+  "plugins": {
+    "123": {
+      "source_url": "https://github.com/example/obs-plugin",
+      "asset_patterns": {
+        "linux": ["*ubuntu-22.04*.deb"]
+      }
+    },
+    "456": {
+      "provider": "direct",
+      "direct_download_urls": [
+        {
+          "url": "https://downloads.example.org/obs-plugin-{plugin_id}.zip",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    }
+  }
+}
+```
+
+`{plugin_id}`, `{owner}`, `{repo}`, `{os}`, `{arch}`, and `{arch_raw}` can be used in direct URL
+templates. Set `allow_repository_files` and `repository_file_patterns` only for plugins that
+intentionally publish usable binaries in their Git repository; it is disabled by default to avoid
+mistaking source files for installable builds. The previous upstream `url-match` / `pages` JSON
+format is still accepted during migration. Replace the example checksum with the actual published
+SHA-256 value; omit the `sha256` field when no checksum is available.
+
+## Planned work
+
+1. Add Windows and macOS installation layouts.
+2. Expand package-format support and add more real-world archive fixtures.
+3. Improve installer recovery and expand compatibility checks beyond forum metadata.
+
+Plugin packages are third-party code. Installation only places package files; it does not execute
+or verify their behavior.
