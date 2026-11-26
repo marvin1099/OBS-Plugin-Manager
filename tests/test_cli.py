@@ -1,0 +1,446 @@
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+from email.message import Message
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+
+from obs_plugin_manager.cli import (
+    _choose_plugin,
+    _compare_versions,
+    _match_plugins,
+    _print_compatibility,
+    main,
+)
+from obs_plugin_manager.errors import AmbiguousPluginError
+from obs_plugin_manager.models import Plugin, PluginDetails
+from obs_plugin_manager.storage import CatalogSnapshot, CatalogStore, InstallManifestStore
+
+
+class FakeForumClient:
+    def __init__(self, details: PluginDetails | None = None) -> None:
+        self.details = details or PluginDetails()
+
+    def fetch_catalog(self) -> dict[str, Plugin]:
+        plugin = Plugin(
+            "123",
+            "Example Plugin",
+            "https://obsproject.com/forum/resources/example.123/",
+            author="Ada",
+        )
+        return {plugin.plugin_id: plugin}
+
+    def fetch_plugin_details(self, plugin: Plugin) -> PluginDetails:
+        return self.details
+
+
+class FakeDownloadResponse(BytesIO):
+    def __init__(self, payload: bytes, url: str) -> None:
+        super().__init__(payload)
+        self.url = url
+        self.headers = Message()
+        self.headers["Content-Type"] = "application/gzip"
+        self.headers["Content-Length"] = str(len(payload))
+
+    def geturl(self) -> str:
+        return self.url
+
+    def __enter__(self) -> FakeDownloadResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def _plugin_package(binary: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        entry = tarfile.TarInfo("obs-plugins/64bit/example-plugin.so")
+        entry.size = len(binary)
+        entry.mode = 0o644
+        archive.addfile(entry, io.BytesIO(binary))
+    return buffer.getvalue()
+
+
+def test_refresh_and_search_commands_use_local_cache(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    config_path = tmp_path / "manager.json"
+
+    assert (
+        main(
+            ["--config", str(config_path), "refresh"],
+            forum_client=FakeForumClient(),
+        )
+        == 0
+    )
+    assert "Cached 1 plugins." in capsys.readouterr().out
+
+    assert main(["--config", str(config_path), "search", "example"]) == 0
+    output = capsys.readouterr().out
+    assert "123\tExample Plugin" in output
+    assert "Author: Ada" in output
+
+
+def test_no_command_prints_help(capsys) -> None:
+    assert main([]) == 0
+    assert "usage: obs-plugin-manager" in capsys.readouterr().out
+
+
+def test_plugin_name_lookup_uses_exact_then_prefix_then_substring() -> None:
+    plugins = {
+        "1": Plugin("1", "Audio Tools", "https://example.org/1"),
+        "2": Plugin("2", "Audio Tools Plus", "https://example.org/2"),
+        "3": Plugin("3", "OBS Audio Bridge", "https://example.org/3"),
+    }
+
+    assert [plugin.plugin_id for plugin in _match_plugins(" AUDIO TOOLS ", plugins)] == ["1"]
+    assert [plugin.plugin_id for plugin in _match_plugins("audio", plugins)] == ["1", "2"]
+    assert [plugin.plugin_id for plugin in _match_plugins("tools plus", plugins)] == ["2"]
+    assert [plugin.plugin_id for plugin in _match_plugins("bridge", plugins)] == ["3"]
+    assert [plugin.plugin_id for plugin in _match_plugins("2", plugins)] == ["2"]
+    assert _match_plugins("missing", plugins) == []
+
+
+def test_plugin_name_lookup_prefers_prefix_matches_over_substring_matches() -> None:
+    plugins = {
+        "1": Plugin("1", "Audio Bridge", "https://example.org/1"),
+        "2": Plugin("2", "OBS Audio Tools", "https://example.org/2"),
+    }
+
+    matches = _match_plugins("audio", plugins)
+
+    assert [plugin.plugin_id for plugin in matches] == ["1"]
+
+
+def test_multiple_plugin_matches_prompt_for_a_selection(capsys) -> None:
+    plugins = [
+        Plugin("1", "Audio Tools", "https://example.org/1"),
+        Plugin("2", "Audio Tools Plus", "https://example.org/2"),
+    ]
+
+    selected = _choose_plugin(plugins, input_fn=lambda prompt: "2")
+
+    assert selected == plugins[1]
+    assert "Multiple plugins match:" in capsys.readouterr().out
+
+
+def test_invalid_multiple_plugin_selection_returns_none(capsys) -> None:
+    plugins = [
+        Plugin("1", "Audio Tools", "https://example.org/1"),
+        Plugin("2", "Audio Tools Plus", "https://example.org/2"),
+    ]
+
+    assert _choose_plugin(plugins, input_fn=lambda prompt: "unknown") is None
+    assert "No valid plugin selection" in capsys.readouterr().err
+
+
+def test_noninteractive_plugin_ambiguity_lists_ids_instead_of_prompting() -> None:
+    plugins = [
+        Plugin("1", "Audio Tools", "https://example.org/1"),
+        Plugin("2", "Audio Tools Plus", "https://example.org/2"),
+    ]
+
+    with pytest.raises(AmbiguousPluginError, match="ID: 1"):
+        _choose_plugin(plugins, input_fn=lambda prompt: "", selector="audio", interactive=False)
+
+
+def test_install_dry_run_resolves_plan_without_downloading_or_creating_plugin_root(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import obs_plugin_manager.downloads as downloads
+
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "obs-plugins"
+    plugin = Plugin("123", "Example Plugin", "https://obsproject.com/forum/resources/example.123/")
+    store = CatalogStore(config_path)
+    store.save(CatalogSnapshot({plugin.plugin_id: plugin}, updated_at=1))
+    rules_path = tmp_path / "rules.json"
+    rules_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugins": {
+                    "123": {"direct_download_urls": ["https://downloads.example/plugin.tar.gz"]}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.set_settings({"download_rules_url": str(rules_path)})
+
+    def unexpected_download(*args, **kwargs):
+        raise AssertionError("dry-run must not download")
+
+    monkeypatch.setattr(downloads, "urlopen", unexpected_download)
+
+    result = main(
+        [
+            "--config",
+            str(config_path),
+            "install",
+            "Example Plugin",
+            "--plugin-dir",
+            str(plugin_root),
+            "--dry-run",
+        ],
+        forum_client=FakeForumClient(),
+    )
+
+    assert result == 0
+    assert not plugin_root.exists()
+    assert "Would install Example Plugin" in capsys.readouterr().out
+
+
+def test_installed_command_reads_the_separate_manifest_and_global_options_parse(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    package = tmp_path / "example.tar.gz"
+    package.write_bytes(_plugin_package(b"plugin bytes"))
+    plugin = Plugin("123", "Example Plugin", "https://obsproject.com/forum/resources/example.123/")
+    PluginInstaller(
+        CatalogStore(tmp_path / "manager.json"),
+        plugin_root,
+        system="Linux",
+        manifest_path=tmp_path / "state.json",
+    ).install(plugin, package, version="1.2.3")
+
+    assert (
+        main(
+            [
+                "--plugin-dir",
+                str(plugin_root),
+                "--state-file",
+                str(tmp_path / "state.json"),
+                "installed",
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert "Example Plugin 1.2.3 (ID: 123)" in output
+    assert "example.tar.gz" in output
+
+
+def test_version_option_prints_package_version(capsys) -> None:
+    with pytest.raises(SystemExit, match="0"):
+        main(["--version"])
+    assert "obs-plugin-manager 0.1.0" in capsys.readouterr().out
+
+
+def test_obs_version_comparison_is_advisory_and_accepts_dotted_versions(capsys) -> None:
+    assert _compare_versions("30.2.0", "30.2") == 0
+    assert _compare_versions("29.1", "30.0") == -1
+    assert _compare_versions("31.0", "30.2.1") == 1
+    assert _compare_versions("unknown", "30.2") is None
+
+    _print_compatibility(PluginDetails(minimum_obs_version="30.2"), "29.1")
+
+    assert "OBS 29.1 is older" in capsys.readouterr().err
+
+
+def test_install_dry_run_reports_minimum_obs_version_without_blocking(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import obs_plugin_manager.downloads as downloads
+
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "obs-plugins"
+    plugin = Plugin("123", "Example Plugin", "https://obsproject.com/forum/resources/example.123/")
+    store = CatalogStore(config_path)
+    store.save(CatalogSnapshot({plugin.plugin_id: plugin}, updated_at=1))
+    rules_path = tmp_path / "rules.json"
+    rules_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugins": {
+                    "123": {"direct_download_urls": ["https://downloads.example/plugin.tar.gz"]}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.set_settings({"download_rules_url": str(rules_path)})
+    monkeypatch.setattr(
+        downloads,
+        "urlopen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("dry-run must not download")),
+    )
+
+    result = main(
+        [
+            "--config",
+            str(config_path),
+            "install",
+            "Example Plugin",
+            "--plugin-dir",
+            str(plugin_root),
+            "--obs-version",
+            "29.1",
+            "--dry-run",
+        ],
+        forum_client=FakeForumClient(PluginDetails(minimum_obs_version="30.2")),
+    )
+
+    assert result == 0
+    assert not plugin_root.exists()
+    assert "OBS 29.1 is older" in capsys.readouterr().err
+
+
+def test_cli_installs_updates_and_uninstalls_by_plugin_name(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import obs_plugin_manager.downloads as downloads
+
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "obs-plugins"
+    plugin = Plugin("123", "Example Plugin", "https://obsproject.com/forum/resources/example.123/")
+    store = CatalogStore(config_path)
+    store.save(CatalogSnapshot({plugin.plugin_id: plugin}))
+    rules_path = tmp_path / "rules.json"
+    rules_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugins": {
+                    "123": {"direct_download_urls": ["https://downloads.example/plugin.tar.gz"]}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.set_settings({"download_rules_url": str(rules_path)})
+    payloads = [_plugin_package(b"version one"), _plugin_package(b"version two")]
+
+    def open_download(request, timeout: float) -> FakeDownloadResponse:
+        return FakeDownloadResponse(payloads.pop(0), request.full_url)
+
+    monkeypatch.setattr(downloads, "urlopen", open_download)
+    fake_forum = FakeForumClient()
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "install",
+                "Example Plugin",
+                "--plugin-dir",
+                str(plugin_root),
+            ],
+            forum_client=fake_forum,
+        )
+        == 0
+    )
+    installed_path = plugin_root / "example-plugin/bin/64bit/example-plugin.so"
+    assert installed_path.read_bytes() == b"version one"
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "update",
+                "Example Plugin",
+                "--plugin-dir",
+                str(plugin_root),
+            ],
+            forum_client=fake_forum,
+        )
+        == 0
+    )
+    assert installed_path.read_bytes() == b"version two"
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "uninstall",
+                "Example Plugin",
+                "--plugin-dir",
+                str(plugin_root),
+            ],
+            forum_client=fake_forum,
+        )
+        == 0
+    )
+    assert not (plugin_root / "example-plugin").exists()
+    assert InstallManifestStore(plugin_root / ".obs-plugin-manager.json").load() == {}
+    output = capsys.readouterr().out
+    assert "Installed Example Plugin" in output
+    assert "Updated Example Plugin" in output
+    assert "Uninstalled Example Plugin" in output
+
+
+def test_update_without_selector_updates_all_managed_plugins(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import obs_plugin_manager.downloads as downloads
+    from obs_plugin_manager.installer import PluginInstaller
+
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "obs-plugins"
+    plugin = Plugin("123", "Example Plugin", "https://obsproject.com/forum/resources/example.123/")
+    store = CatalogStore(config_path)
+    store.save(CatalogSnapshot({plugin.plugin_id: plugin}))
+    rules_path = tmp_path / "rules.json"
+    rules_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugins": {
+                    "123": {"direct_download_urls": ["https://downloads.example/plugin.tar.gz"]}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.set_settings({"download_rules_url": str(rules_path)})
+    package_path = tmp_path / "initial.tar.gz"
+    package_path.write_bytes(_plugin_package(b"initial"))
+    PluginInstaller(store, plugin_root, system="Linux").install(
+        plugin,
+        package_path,
+        version="1.0",
+    )
+
+    def open_download(request, timeout: float) -> FakeDownloadResponse:
+        return FakeDownloadResponse(_plugin_package(b"updated"), request.full_url)
+
+    monkeypatch.setattr(downloads, "urlopen", open_download)
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "update",
+                "--plugin-dir",
+                str(plugin_root),
+            ],
+            forum_client=FakeForumClient(),
+        )
+        == 0
+    )
+
+    assert (plugin_root / "example-plugin/bin/64bit/example-plugin.so").read_bytes() == b"updated"
+    assert "Updated Example Plugin" in capsys.readouterr().out
