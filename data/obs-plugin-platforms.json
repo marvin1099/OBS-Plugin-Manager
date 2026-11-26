@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "defaults": {
+    "provider": "auto",
+    "asset_patterns": {
+      "windows": [
+        "*windows*{arch}*.zip",
+        "*windows*{arch_raw}*.zip",
+        "*win*{arch}*.zip",
+        "*win*{arch_raw}*.zip",
+        "*windows*.zip",
+        "*win64*.zip",
+        "*.exe",
+        "*.zip"
+      ],
+      "macos": [
+        "*macos*universal*.pkg",
+        "*macos*{arch}*.zip",
+        "*macos*{arch_raw}*.zip",
+        "*macos*.pkg",
+        "*macos*.zip",
+        "*darwin*.zip",
+        "*.dmg",
+        "*.pkg",
+        "*.zip"
+      ],
+      "linux": [
+        "*linux*{arch}*.zip",
+        "*{arch_raw}*linux*.zip",
+        "*linux*{arch_raw}*.zip",
+        "*linux*{arch}*.tar.gz",
+        "*linux*.tar.gz",
+        "*linux*.tar.xz",
+        "*linux*.tar.zst",
+        "*linux*.deb",
+        "*linux*.rpm",
+        "*linux*.appimage",
+        "*.zip",
+        "*.tar.gz",
+        "*.tar.xz"
+      ]
+    },
+    "exclude_patterns": [
+      "*source*.zip",
+      "*source*.tar",
+      "*source*.tar.*",
+      "*-src.*",
+      "*debug*",
+      "*dbgsym*",
+      "*.pdb",
+      "*.ddeb",
+      "*.sig",
+      "*.asc",
+      "*.sha256",
+      "*.sha512"
+    ],
+    "repository_file_patterns": {
+      "windows": ["*.dll"],
+      "macos": ["*.dylib"],
+      "linux": ["*.so"]
+    },
+    "allow_repository_files": false
+  },
+  "hosts": {
+    "github.com": {
+        "provider": "github",
+      "api_base": "https://api.github.com",
+      "raw_base": "https://raw.githubusercontent.com"
+    }
+  },
+  "plugins": {}
+}
