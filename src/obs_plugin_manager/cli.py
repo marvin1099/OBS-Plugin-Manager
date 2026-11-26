@@ -1,0 +1,813 @@
+"""Command-line interface for OBS Plugin Manager."""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import re
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+from obs_plugin_manager import __version__
+from obs_plugin_manager.catalog import SORT_FIELDS, CatalogService, ForumClient, ForumGateway
+from obs_plugin_manager.downloads import (
+    ArtifactDownloader,
+    DownloadCandidate,
+    DownloadResolver,
+    PluginDownloadService,
+)
+from obs_plugin_manager.errors import AmbiguousPluginError, InstallError, OBSPluginManagerError
+from obs_plugin_manager.installer import (
+    PluginInstaller,
+    UninstallResult,
+    default_plugin_directory,
+)
+from obs_plugin_manager.models import Plugin, PluginDetails
+from obs_plugin_manager.rules import DEFAULT_RULES_URL, DownloadRulesRepository
+from obs_plugin_manager.storage import CatalogStore, default_config_path
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="obs-plugin-manager",
+        description="Search, install, update, and uninstall OBS Studio plugins.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help=f"catalog cache and settings file (default: {default_config_path()})",
+    )
+    parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        help="OBS user plugin directory (default: detected platform user directory)",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        help="install manifest path (default: .obs-plugin-manager.json in the plugin directory)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=20.0,
+        metavar="SECONDS",
+        help="network timeout in seconds (default: 20)",
+    )
+    parser.add_argument(
+        "--obs-version",
+        metavar="VERSION",
+        help="OBS version to compare with a plugin's stated minimum (advisory only)",
+    )
+    commands = parser.add_subparsers(dest="command")
+
+    commands.add_parser("refresh", help="download and cache the full plugin catalog")
+
+    search_parser = commands.add_parser("search", help="search catalog plugins")
+    search_parser.add_argument("terms", nargs="+", help="words that must match a plugin")
+    _add_sort_options(search_parser)
+    search_parser.add_argument("--refresh", action="store_true", help="refresh the catalog first")
+
+    list_parser = commands.add_parser("list", help="list catalog plugins")
+    _add_sort_options(list_parser)
+    list_parser.add_argument("--refresh", action="store_true", help="refresh the catalog first")
+
+    show_parser = commands.add_parser("show", help="show a cached plugin by forum ID")
+    show_parser.add_argument("plugin_id")
+    show_parser.add_argument("--refresh", action="store_true", help="refresh the catalog first")
+
+    download_parser = commands.add_parser(
+        "download",
+        help="resolve and download a compatible release artifact (does not install it)",
+    )
+    download_parser.add_argument(
+        "plugin",
+        metavar="PLUGIN_ID_OR_NAME",
+        help="OBS forum resource ID or plugin name",
+    )
+    download_parser.add_argument(
+        "--asset",
+        help="select an exact asset name or filename glob if resolution finds several",
+    )
+    download_parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="base directory for downloads (a subdirectory for the plugin ID is created)",
+    )
+    download_parser.add_argument(
+        "--refresh-rules",
+        action="store_true",
+        help="bypass the cached upstream rules document",
+    )
+    download_parser.add_argument("--refresh", action="store_true", help="refresh the catalog first")
+
+    install_parser = commands.add_parser(
+        "install",
+        help="download and install a plugin into the OBS user plugin directory",
+    )
+    install_parser.add_argument(
+        "plugin",
+        metavar="PLUGIN_ID_OR_NAME",
+        help="OBS forum resource ID or plugin name",
+    )
+    install_parser.add_argument(
+        "--asset",
+        help="select an exact artifact name or filename glob when several match",
+    )
+    install_parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the global OBS user plugin directory",
+    )
+    install_parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the install manifest path",
+    )
+    install_parser.add_argument(
+        "--refresh-rules",
+        action="store_true",
+        help="bypass the cached upstream rules document",
+    )
+    install_parser.add_argument("--refresh", action="store_true", help="refresh the catalog first")
+    install_parser.add_argument(
+        "--obs-version",
+        default=argparse.SUPPRESS,
+        metavar="VERSION",
+        help="override the global OBS version for compatibility checks",
+    )
+    install_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="resolve and show the install plan without downloading or changing files",
+    )
+
+    update_parser = commands.add_parser(
+        "update",
+        help="update one manager-installed plugin, or all when no plugin is specified",
+    )
+    update_parser.add_argument(
+        "plugin",
+        nargs="?",
+        metavar="PLUGIN_ID_OR_NAME",
+        help="OBS forum resource ID or plugin name (default: update all installed plugins)",
+    )
+    update_parser.add_argument(
+        "--asset",
+        help="select an exact artifact name or filename glob when several match",
+    )
+    update_parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the global OBS user plugin directory",
+    )
+    update_parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the install manifest path",
+    )
+    update_parser.add_argument("--refresh", action="store_true", help="refresh the catalog first")
+    update_parser.add_argument(
+        "--refresh-rules",
+        action="store_true",
+        help="bypass the cached upstream rules document",
+    )
+    update_parser.add_argument(
+        "--obs-version",
+        default=argparse.SUPPRESS,
+        metavar="VERSION",
+        help="override the global OBS version for compatibility checks",
+    )
+    update_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="replace locally modified files belonging to this plugin",
+    )
+    update_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="resolve and show update plans without downloading or changing files",
+    )
+
+    installed_parser = commands.add_parser(
+        "installed",
+        help="list plugins tracked by OBS Plugin Manager",
+    )
+    installed_parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the global OBS user plugin directory",
+    )
+    installed_parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the install manifest path",
+    )
+
+    uninstall_parser = commands.add_parser(
+        "uninstall",
+        help="remove a plugin installed and tracked by OBS Plugin Manager",
+    )
+    uninstall_parser.add_argument(
+        "plugin",
+        metavar="PLUGIN_ID_OR_NAME",
+        help="OBS forum resource ID or installed plugin name",
+    )
+    uninstall_parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the global OBS user plugin directory",
+    )
+    uninstall_parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="override the install manifest path",
+    )
+    uninstall_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="also remove locally modified plugin files",
+    )
+    uninstall_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show what would be removed without changing files",
+    )
+
+    rules_parser = commands.add_parser(
+        "rules-url",
+        help="show or set the local path / URL used for download rules",
+    )
+    rules_parser.add_argument("source", nargs="?", help="local JSON path or HTTP(S) URL")
+    rules_parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="restore the default upstream rules URL",
+    )
+
+    return parser
+
+
+def _add_sort_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--sort",
+        choices=tuple(SORT_FIELDS),
+        default="updated",
+        help="sort field (default: updated)",
+    )
+    parser.add_argument("--ascending", action="store_true", help="sort in ascending order")
+
+
+def _print_plugins(plugins: Sequence[Plugin]) -> None:
+    if not plugins:
+        print("No plugins found in the local catalog.")
+        return
+    for plugin in plugins:
+        print(f"{plugin.plugin_id}\t{plugin.title or '(untitled)'}")
+        if plugin.author:
+            print(f"  Author: {plugin.author}")
+        if plugin.stars is not None:
+            print(f"  Rating: {plugin.stars:g}")
+        if plugin.url:
+            print(f"  URL: {plugin.url}")
+
+
+def _print_plugin(plugin: Plugin) -> None:
+    print(f"{plugin.title or '(untitled)'} (ID {plugin.plugin_id})")
+    print(f"URL: {plugin.url or '(not listed)'}")
+    print(f"Author: {plugin.author or '(unknown)'}")
+    if plugin.description:
+        print(f"Description: {plugin.description}")
+    if plugin.stars is not None:
+        print(f"Rating: {plugin.stars:g}")
+    if plugin.downloads is not None:
+        print(f"Downloads: {plugin.downloads}")
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    forum_client: ForumGateway | None = None,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
+
+    store = CatalogStore(args.config or default_config_path())
+    forum = forum_client or ForumClient(timeout=args.timeout)
+    service = CatalogService(store, forum, auto_refresh=True)
+    try:
+        if args.command == "refresh":
+            snapshot = service.refresh()
+            print(f"Cached {len(snapshot.plugins)} plugins.")
+        elif args.command == "search":
+            _print_plugins(
+                service.search(
+                    args.terms,
+                    args.sort,
+                    not args.ascending,
+                    force_refresh=args.refresh,
+                )
+            )
+            _print_catalog_warning(service)
+        elif args.command == "list":
+            _print_plugins(
+                service.list_plugins(
+                    args.sort,
+                    not args.ascending,
+                    force_refresh=args.refresh,
+                )
+            )
+            _print_catalog_warning(service)
+        elif args.command == "show":
+            plugin = service.get_catalog(force_refresh=args.refresh).plugins.get(args.plugin_id)
+            _print_catalog_warning(service)
+            if plugin is None:
+                print(f"No cached plugin found with ID {args.plugin_id}.", file=sys.stderr)
+                return 1
+            _print_plugin(plugin)
+        elif args.command == "rules-url":
+            rules_repository = DownloadRulesRepository(store, timeout=args.timeout)
+            if args.reset and args.source:
+                parser.error("rules-url accepts either SOURCE or --reset, not both")
+            if args.reset:
+                rules_repository.set_source(DEFAULT_RULES_URL)
+            elif args.source:
+                rules_repository.set_source(args.source)
+            print(rules_repository.source)
+        elif args.command == "download":
+            selected_plugin = _select_catalog_plugin(args.plugin, service, args.refresh)
+            if selected_plugin is None:
+                return 1
+            rules_repository, download_service = _make_download_service(store, forum, args.timeout)
+            plugin, candidates = download_service.resolve(
+                selected_plugin.plugin_id,
+                force_refresh_rules=args.refresh_rules,
+            )
+            if rules_repository.warning:
+                print(f"Warning: {rules_repository.warning}", file=sys.stderr)
+            selected = _select_candidate(candidates, args.asset)
+            if selected is None:
+                return _report_candidate_selection(candidates, args.asset)
+            output_base = args.output_dir or store.path.parent / "downloads"
+            artifact = download_service.download(
+                selected,
+                output_base / plugin.plugin_id,
+            )
+            print(f"Downloaded {selected.name} to {artifact.path}")
+            print(f"Size: {artifact.size} bytes")
+            _print_artifact_checksum(selected, artifact.sha256)
+        elif args.command == "install":
+            selected_plugin = _select_catalog_plugin(args.plugin, service, args.refresh)
+            if selected_plugin is None:
+                return 1
+            installer = _make_installer(store, args)
+            if selected_plugin.plugin_id in installer.list_installed():
+                raise OBSPluginManagerError(
+                    f"{selected_plugin.title} is already managed as installed; use update."
+                )
+            return _install_or_update(
+                selected_plugin,
+                "install",
+                installer,
+                store,
+                forum,
+                args,
+            )
+        elif args.command == "update":
+            installer = _make_installer(store, args)
+            records = installer.list_installed()
+            if not records:
+                print("No manager-installed plugins were found.", file=sys.stderr)
+                return 1
+            if args.plugin:
+                selected_plugin = _select_catalog_plugin(args.plugin, service, args.refresh)
+                if selected_plugin is None:
+                    return 1
+                if selected_plugin.plugin_id not in records:
+                    raise OBSPluginManagerError(
+                        f"{selected_plugin.title} is not managed as installed; use install."
+                    )
+                return _install_or_update(
+                    selected_plugin,
+                    "update",
+                    installer,
+                    store,
+                    forum,
+                    args,
+                )
+
+            catalog = service.get_catalog(force_refresh=args.refresh)
+            _print_catalog_warning(service)
+            failures = 0
+            for plugin_id, record in sorted(
+                records.items(), key=lambda pair: (pair[1].title.casefold(), pair[0])
+            ):
+                plugin = catalog.plugins.get(plugin_id)
+                if plugin is None:
+                    failures += 1
+                    print(
+                        f"Could not update {record.title}: not found in the cached catalog.",
+                        file=sys.stderr,
+                    )
+                    continue
+                try:
+                    result = _install_or_update(
+                        plugin,
+                        "update",
+                        installer,
+                        store,
+                        forum,
+                        args,
+                    )
+                except OBSPluginManagerError as exc:
+                    print(f"Could not update {record.title}: {exc}", file=sys.stderr)
+                    failures += 1
+                else:
+                    failures += result != 0
+            return 1 if failures else 0
+        elif args.command == "installed":
+            installer = _make_installer(store, args)
+            records = installer.list_installed()
+            if not records:
+                print("No manager-installed plugins.")
+            for plugin_id, record in sorted(
+                records.items(), key=lambda pair: (pair[1].title.casefold(), pair[0])
+            ):
+                version = record.version or "unknown version"
+                path = Path(record.plugin_root) / record.directory
+                print(f"{record.title} {version} (ID: {plugin_id})")
+                print(f"  Artifact: {record.artifact_name}")
+                print(f"  Location: {path}")
+        elif args.command == "uninstall":
+            installer = _make_installer(store, args)
+            records = installer.list_installed()
+            plugins = {
+                plugin_id: Plugin(plugin_id, record.title, "")
+                for plugin_id, record in records.items()
+            }
+            matches = _match_plugins(args.plugin, plugins)
+            if not matches:
+                print(
+                    f"No manager-installed plugin matches {args.plugin!r}.",
+                    file=sys.stderr,
+                )
+                return 1
+            selected_plugin = _choose_plugin(
+                matches,
+                input_fn=input,
+                selector=args.plugin,
+            )
+            if selected_plugin is None:
+                return 2
+            record = records[selected_plugin.plugin_id]
+            if args.dry_run:
+                modified = installer.modified_files(selected_plugin.plugin_id)
+                action = "remove all files" if args.force else "preserve locally modified files"
+                print(
+                    f"Would uninstall {record.title} from "
+                    f"{Path(record.plugin_root) / record.directory}; {action}."
+                )
+                if modified and not args.force:
+                    print(f"Would preserve: {', '.join(modified)}")
+                return 0
+            result = installer.uninstall(selected_plugin.plugin_id, force=args.force)
+            _print_uninstall_result(result)
+        return 0
+    except AmbiguousPluginError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except (OBSPluginManagerError, OSError, ValueError, EOFError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _select_candidate(
+    candidates: Sequence[DownloadCandidate],
+    selector: str | None,
+) -> DownloadCandidate | None:
+    if selector is None:
+        return candidates[0] if len(candidates) == 1 else None
+    matches = [
+        candidate
+        for candidate in candidates
+        if candidate.name.casefold() == selector.casefold()
+        or fnmatch.fnmatchcase(candidate.name.casefold(), selector.casefold())
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _report_candidate_selection(
+    candidates: Sequence[DownloadCandidate],
+    selector: str | None,
+) -> int:
+    if not candidates:
+        print("No compatible downloadable artifacts were found.", file=sys.stderr)
+        return 1
+    if selector:
+        print(
+            f"Artifact selector {selector!r} did not uniquely match a candidate.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"Found {len(candidates)} compatible artifacts. Choose one with --asset:",
+            file=sys.stderr,
+        )
+    for candidate in candidates:
+        print(f"  {candidate.name}", file=sys.stderr)
+    return 2
+
+
+def _select_catalog_plugin(
+    selector: str,
+    service: CatalogService,
+    force_refresh: bool = False,
+) -> Plugin | None:
+    snapshot = service.get_catalog(force_refresh=force_refresh)
+    _print_catalog_warning(service)
+    matches = _match_plugins(selector, snapshot.plugins)
+    if not matches:
+        print(
+            f"No plugin matches {selector!r} in the catalog.",
+            file=sys.stderr,
+        )
+        return None
+    return _choose_plugin(matches, input_fn=input, selector=selector)
+
+
+def _positive_float(value: str) -> float:
+    try:
+        result = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
+    if result <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return result
+
+
+def _make_installer(store: CatalogStore, args: argparse.Namespace) -> PluginInstaller:
+    return PluginInstaller(
+        store,
+        args.plugin_dir or default_plugin_directory(),
+        manifest_path=args.state_file,
+    )
+
+
+def _print_catalog_warning(service: CatalogService) -> None:
+    if service.warning:
+        print(f"Warning: {service.warning}", file=sys.stderr)
+
+
+def _make_download_service(
+    store: CatalogStore,
+    forum: ForumGateway,
+    timeout: float,
+) -> tuple[DownloadRulesRepository, PluginDownloadService]:
+    rules_repository = DownloadRulesRepository(store, timeout=timeout)
+    download_service = PluginDownloadService(
+        store,
+        forum,
+        rules_repository,
+        resolver=DownloadResolver(timeout=timeout),
+        downloader=ArtifactDownloader(timeout=timeout),
+    )
+    return rules_repository, download_service
+
+
+def _install_or_update(
+    plugin: Plugin,
+    operation: str,
+    installer: PluginInstaller,
+    store: CatalogStore,
+    forum: ForumGateway,
+    args: argparse.Namespace,
+) -> int:
+    modified_files: tuple[str, ...] = ()
+    if operation == "update":
+        modified_files = installer.modified_files(plugin.plugin_id)
+        if modified_files and not args.force:
+            raise InstallError(
+                "Locally modified plugin files would be replaced: "
+                f"{', '.join(modified_files)}. Re-run with --force to replace them."
+            )
+
+    rules_repository, download_service = _make_download_service(store, forum, args.timeout)
+    resolved_plugin, details, candidates = download_service.resolve_with_details(
+        plugin.plugin_id,
+        force_refresh_rules=args.refresh_rules,
+    )
+    if rules_repository.warning:
+        print(f"Warning: {rules_repository.warning}", file=sys.stderr)
+    candidate = _select_candidate(candidates, args.asset)
+    if candidate is None:
+        return _report_candidate_selection(candidates, args.asset)
+
+    _print_compatibility(details, args.obs_version)
+    if operation == "update":
+        current = installer.list_installed()[plugin.plugin_id]
+        target = Path(current.plugin_root) / current.directory
+    else:
+        target = installer.plugin_root / installer.planned_directory(resolved_plugin)
+    if args.dry_run:
+        version = candidate.version or "unknown version"
+        print(f"Would {operation} {resolved_plugin.title} {version} from {candidate.name}.")
+        print(f"  Target: {target}")
+        if modified_files and args.force:
+            print(f"  --force would replace local edits: {', '.join(modified_files)}")
+        return 0
+
+    artifact_dir = store.path.parent / "downloads" / resolved_plugin.plugin_id
+    artifact = download_service.download(candidate, artifact_dir)
+    if operation == "install":
+        record = installer.install(
+            resolved_plugin,
+            artifact.path,
+            version=candidate.version,
+        )
+        verb = "Installed"
+    else:
+        record = installer.update(
+            resolved_plugin,
+            artifact.path,
+            version=candidate.version,
+            force=args.force,
+        )
+        verb = "Updated"
+    print(f"{verb} {record.title} {record.version or '(version unknown)'} from {candidate.name}.")
+    print(f"  Location: {Path(record.plugin_root) / record.directory}")
+    print(f"  Size: {artifact.size} bytes")
+    _print_artifact_checksum(candidate, artifact.sha256, indent="  ")
+    if modified_files and args.force:
+        print(f"  Replaced local edits: {', '.join(modified_files)}")
+    return 0
+
+
+def _print_uninstall_result(result: UninstallResult) -> None:
+    record = result.record
+    print(f"Uninstalled {record.title} from {Path(record.plugin_root) / record.directory}")
+    if result.preserved_files:
+        print("Preserved locally modified files: " + ", ".join(result.preserved_files))
+
+
+def _version_components(value: str) -> tuple[int, ...] | None:
+    match = re.search(r"\d+(?:\.\d+)*", value)
+    if match is None:
+        return None
+    try:
+        return tuple(int(component) for component in match.group().split("."))
+    except ValueError:
+        return None
+
+
+def _compare_versions(current: str, minimum: str) -> int | None:
+    current_parts = _version_components(current)
+    minimum_parts = _version_components(minimum)
+    if current_parts is None or minimum_parts is None:
+        return None
+    length = max(len(current_parts), len(minimum_parts))
+    current_normalized = current_parts + (0,) * (length - len(current_parts))
+    minimum_normalized = minimum_parts + (0,) * (length - len(minimum_parts))
+    return (current_normalized > minimum_normalized) - (current_normalized < minimum_normalized)
+
+
+def _print_compatibility(details: PluginDetails, obs_version: str | None) -> None:
+    if details.supported_platforms:
+        print(
+            "Plugin compatibility metadata: supported platforms "
+            + ", ".join(details.supported_platforms)
+            + ".",
+            file=sys.stderr,
+        )
+    if details.bit_versions:
+        print(
+            "Plugin compatibility metadata: architectures " + ", ".join(details.bit_versions) + ".",
+            file=sys.stderr,
+        )
+    minimum = details.minimum_obs_version
+    if not minimum:
+        return
+    if not obs_version:
+        print(
+            f"Compatibility warning: the plugin lists OBS {minimum} as its minimum; "
+            "set --obs-version to check your OBS installation.",
+            file=sys.stderr,
+        )
+        return
+    comparison = _compare_versions(obs_version, minimum)
+    if comparison is None:
+        print(
+            f"Compatibility warning: could not compare OBS version {obs_version!r} "
+            f"with the plugin's stated minimum {minimum!r}.",
+            file=sys.stderr,
+        )
+    elif comparison < 0:
+        print(
+            f"Compatibility warning: OBS {obs_version} is older than the plugin's "
+            f"stated minimum {minimum}.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"Compatibility check: OBS {obs_version} meets the plugin's stated minimum "
+            f"of {minimum}.",
+            file=sys.stderr,
+        )
+
+
+def _print_artifact_checksum(
+    candidate: DownloadCandidate,
+    actual_sha256: str,
+    *,
+    indent: str = "",
+) -> None:
+    if candidate.sha256:
+        status = "verified against the published checksum"
+    else:
+        status = "calculated locally; no published checksum was provided"
+    print(f"{indent}SHA-256: {actual_sha256} ({status})")
+
+
+def _match_plugins(selector: str, plugins: Mapping[str, Plugin]) -> list[Plugin]:
+    """Match an ID or plugin name by exact title, prefix, then substring."""
+    selector = selector.strip()
+    if not selector:
+        return []
+    plugin_by_id = plugins.get(selector)
+    if plugin_by_id is not None:
+        return [plugin_by_id]
+
+    query = " ".join(selector.casefold().split())
+
+    def sort(matches: Sequence[Plugin]) -> list[Plugin]:
+        return sorted(
+            matches,
+            key=lambda plugin: (plugin.title.casefold(), plugin.plugin_id),
+        )
+
+    named_plugins = [plugin for plugin in plugins.values() if plugin.title]
+    exact = [
+        plugin for plugin in named_plugins if " ".join(plugin.title.casefold().split()) == query
+    ]
+    if exact:
+        return sort(exact)
+
+    starts_with = [
+        plugin
+        for plugin in named_plugins
+        if " ".join(plugin.title.casefold().split()).startswith(query)
+    ]
+    if starts_with:
+        return sort(starts_with)
+
+    contains = [
+        plugin for plugin in named_plugins if query in " ".join(plugin.title.casefold().split())
+    ]
+    return sort(contains)
+
+
+def _choose_plugin(
+    matches: Sequence[Plugin],
+    input_fn: Callable[[str], str],
+    selector: str = "",
+    interactive: bool | None = None,
+) -> Plugin | None:
+    """Return a sole match or prompt once when several names match."""
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        return None
+    if interactive is None:
+        interactive = sys.stdin.isatty() if input_fn is input else True
+    if not interactive:
+        raise AmbiguousPluginError(selector or "(unspecified)", list(matches))
+
+    print("Multiple plugins match:")
+    for index, plugin in enumerate(matches, start=1):
+        print(f"  {index}. {plugin.title or '(untitled)'} (ID {plugin.plugin_id})")
+    try:
+        answer = input_fn("Select a plugin by number: ").strip()
+    except EOFError:
+        answer = ""
+    if answer.isdecimal():
+        selection = int(answer)
+        if 1 <= selection <= len(matches):
+            return matches[selection - 1]
+    print("No valid plugin selection was made.", file=sys.stderr)
+    return None
