@@ -385,6 +385,7 @@ class PluginInstaller:
                 extracted.mkdir()
                 try:
                     _extract_package(Path(archive), extracted)
+                    _reject_external_install_hooks(extracted)
                     _build_plugin_layout(extracted, staged, self.system)
                 except InstallError:
                     raise
@@ -767,6 +768,22 @@ def _extract_package(archive: Path, destination: Path) -> None:
             raise InstallError(
                 "Unsupported plugin package; use a ZIP, TAR, TAR.GZ, TAR.XZ, or Debian package."
             ) from exc
+
+
+def _reject_external_install_hooks(extracted: Path) -> None:
+    """Avoid claiming success when a package requires an external install script."""
+    hook_names = {"install", "install.sh", "setup", "setup.sh", "postinstall.sh", "post-install.sh"}
+    hooks = sorted(
+        path.relative_to(extracted).as_posix()
+        for path in extracted.rglob("*")
+        if path.is_file() and path.name.casefold() in hook_names
+    )
+    if hooks:
+        raise InstallError(
+            "Package contains external installation script(s): "
+            f"{', '.join(hooks)}. OBS Plugin Manager never executes package scripts; "
+            "additional system or desktop setup may be required, so this package was not installed."
+        )
 
 
 def _is_linux_plugin_binary(path: Path) -> bool:

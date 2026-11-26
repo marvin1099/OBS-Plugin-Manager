@@ -96,6 +96,32 @@ def test_install_extracts_deb_data_without_running_package_scripts(tmp_path: Pat
     ).read_bytes() == b"[Plugin]\nName=SVG\n"
 
 
+def test_install_refuses_archives_that_require_external_install_hooks(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    package = tmp_path / "plugin-with-install-hook.tar.gz"
+    with tarfile.open(package, "w:gz") as archive:
+        binary = tarfile.TarInfo("obs-plugins/64bit/test-plugin.so")
+        binary.size = len(b"fake plugin binary")
+        archive.addfile(binary, io.BytesIO(b"fake plugin binary"))
+        hook_content = b"#!/bin/sh\n# extra system setup\n"
+        hook = tarfile.TarInfo("plugin/install.sh")
+        hook.size = len(hook_content)
+        hook.mode = 0o755
+        archive.addfile(hook, io.BytesIO(hook_content))
+
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
+
+    with pytest.raises(InstallError, match="never executes package scripts"):
+        installer.install(
+            Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/"),
+            package,
+        )
+
+    assert list(plugin_root.iterdir()) == []
+
+
 def test_update_replaces_manager_owned_files_and_uninstall_removes_them(tmp_path: Path) -> None:
     from obs_plugin_manager.installer import PluginInstaller
 
