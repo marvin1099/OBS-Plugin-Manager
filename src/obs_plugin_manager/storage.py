@@ -1,0 +1,194 @@
+"""Local, atomic persistence for the plugin catalog cache."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from obs_plugin_manager.errors import CatalogStoreError, InstallManifestError
+from obs_plugin_manager.models import Plugin
+
+SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogSnapshot:
+    """A cached plugin catalog and the time it was last refreshed."""
+
+    plugins: dict[str, Plugin]
+    updated_at: int = 0
+
+
+def default_config_path() -> Path:
+    """Return the platform-appropriate application configuration file."""
+    system = platform.system()
+    if system == "Windows":
+        root = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    elif system == "Darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return root / "obs-plugin-manager" / "obs-plugin-manager.json"
+
+
+class CatalogStore:
+    """Read and write catalog data while preserving unrelated legacy settings."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def load(self) -> CatalogSnapshot:
+        document = self._read_document()
+        raw_plugins = document.get("catalog", document.get("online_cached_plugins", {}))
+        if not isinstance(raw_plugins, Mapping):
+            raise CatalogStoreError(f"Catalog data in {self.path} must be a JSON object.")
+
+        plugins: dict[str, Plugin] = {}
+        for plugin_id, value in raw_plugins.items():
+            if not isinstance(value, Mapping):
+                continue
+            key = str(plugin_id)
+            plugins[key] = Plugin.from_mapping(key, value)
+
+        updated_at = document.get(
+            "catalog_updated_at",
+            document.get("plugin_cache_time", document.get("plugin_soft_cache_time", 0)),
+        )
+        try:
+            cache_time = int(updated_at)
+        except (TypeError, ValueError):
+            cache_time = 0
+        return CatalogSnapshot(plugins=plugins, updated_at=cache_time)
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        """Read a setting from the shared application JSON file."""
+        return self._read_document().get(key, default)
+
+    def set_settings(self, settings: Mapping[str, Any]) -> None:
+        """Persist settings without discarding catalog or legacy configuration."""
+        document = self._read_document()
+        document.update(settings)
+        self._write_document(document)
+
+    def remove_setting(self, key: str) -> None:
+        """Remove one setting while preserving catalog and unrelated settings."""
+        document = self._read_document()
+        if key in document:
+            document.pop(key)
+            self._write_document(document)
+
+    def save(self, snapshot: CatalogSnapshot) -> None:
+        document = self._read_document()
+        document["schema_version"] = SCHEMA_VERSION
+        document["catalog_updated_at"] = snapshot.updated_at
+        document["catalog"] = {
+            plugin_id: plugin.to_mapping() for plugin_id, plugin in sorted(snapshot.plugins.items())
+        }
+        document.pop("online_cached_plugins", None)
+        document.pop("plugin_cache_time", None)
+        document.pop("plugin_soft_cache_time", None)
+
+        self._write_document(document)
+
+    def _write_document(self, document: dict[str, Any]) -> None:
+        temporary_path: Path | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                json.dump(document, temporary_file, indent=2, sort_keys=True)
+                temporary_file.write("\n")
+                temporary_path = Path(temporary_file.name)
+            os.replace(temporary_path, self.path)
+        except (OSError, TypeError, ValueError) as exc:
+            raise CatalogStoreError(f"Could not save catalog cache {self.path}: {exc}") from exc
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+    def _read_document(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {}
+        try:
+            with self.path.open(encoding="utf-8") as cache_file:
+                document = json.load(cache_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CatalogStoreError(f"Could not read catalog cache {self.path}: {exc}") from exc
+        if not isinstance(document, dict):
+            raise CatalogStoreError(f"Catalog cache {self.path} must contain a JSON object.")
+        return document
+
+
+class InstallManifestStore:
+    """Persist plugin ownership separately from the searchable catalog and settings."""
+
+    SCHEMA_VERSION = 1
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path).expanduser()
+
+    def load(self) -> dict[str, Any] | None:
+        if not self.path.exists():
+            return None
+        try:
+            with self.path.open(encoding="utf-8") as manifest_file:
+                document = json.load(manifest_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise InstallManifestError(
+                f"Could not read install manifest {self.path}: {exc}"
+            ) from exc
+        if not isinstance(document, dict):
+            raise InstallManifestError(f"Install manifest {self.path} must contain a JSON object.")
+        version = document.get("schema_version")
+        if (
+            not isinstance(version, int)
+            or isinstance(version, bool)
+            or version != self.SCHEMA_VERSION
+        ):
+            raise InstallManifestError(f"Unsupported install manifest version: {version!r}.")
+        records = document.get("installed_plugins", {})
+        if not isinstance(records, dict):
+            raise InstallManifestError(
+                f"Installed plugin records in {self.path} must be a JSON object."
+            )
+        return records
+
+    def save(self, records: Mapping[str, Mapping[str, Any]]) -> None:
+        document = {
+            "schema_version": self.SCHEMA_VERSION,
+            "installed_plugins": {key: dict(value) for key, value in sorted(records.items())},
+        }
+        temporary_path: Path | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                json.dump(document, temporary_file, indent=2, sort_keys=True)
+                temporary_file.write("\n")
+                temporary_path = Path(temporary_file.name)
+            os.replace(temporary_path, self.path)
+        except (OSError, TypeError, ValueError) as exc:
+            raise InstallManifestError(
+                f"Could not save install manifest {self.path}: {exc}"
+            ) from exc
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
