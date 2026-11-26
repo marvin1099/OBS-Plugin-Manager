@@ -23,6 +23,28 @@ def test_parse_plugin_page_extracts_listing_fields() -> None:
     assert plugin.downloads == 1234
 
 
+def test_parse_current_obs_resource_card_class() -> None:
+    html = """
+    <div class="structItem structItem--resource js-inlineModContainer
+                js-resourceListItem-2479" data-author="Ada">
+      <div class="structItem-title">
+        <a href="/forum/resources/current-plugin.2479/" data-tp-primary>
+          Current Plugin
+        </a>
+      </div>
+      <div class="structItem-resourceTagLine">A current resource card.</div>
+    </div>
+    """
+
+    parsed = parse_plugin_page(html, "https://obsproject.com")
+
+    assert parsed.plugins["2479"].title == "Current Plugin"
+    assert parsed.plugins["2479"].author == "Ada"
+    assert parsed.plugins["2479"].url == (
+        "https://obsproject.com/forum/resources/current-plugin.2479/"
+    )
+
+
 def test_parse_plugin_page_handles_missing_optional_fields() -> None:
     html = (FIXTURES / "plugins-page-2.html").read_text(encoding="utf-8")
 

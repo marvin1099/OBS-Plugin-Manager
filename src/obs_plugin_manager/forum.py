@@ -9,7 +9,7 @@ from urllib.parse import urljoin
 
 from obs_plugin_manager.models import Plugin, PluginDetails
 
-_RESOURCE_ID = re.compile(r"(?:^|\s)resource-(\d+)(?:\s|$)")
+_RESOURCE_ID = re.compile(r"(?:^|\s)(?:resource|js-resourceListItem)-(\d+)(?:\s|$)")
 _NUMBER = re.compile(r"([\d][\d,.]*)\s*([kmb])?", re.IGNORECASE)
 _STAR_VALUE = re.compile(r"\d+(?:\.\d+)?")
 
