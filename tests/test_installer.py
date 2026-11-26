@@ -1,0 +1,322 @@
+import io
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from obs_plugin_manager.errors import InstallError
+from obs_plugin_manager.models import Plugin
+from obs_plugin_manager.storage import CatalogStore, InstallManifestStore
+
+
+def _make_plugin_tarball(path: Path, binary: bytes = b"version one") -> None:
+    with tarfile.open(path, "w:gz") as archive:
+        files = {
+            "obs-plugins/64bit/test-plugin.so": binary,
+            "data/obs-plugins/test-plugin/locale/en-US.ini": b"[Plugin]\nName=Test\n",
+        }
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = 0o755 if name.endswith(".so") else 0o644
+            archive.addfile(info, io.BytesIO(content))
+
+
+def _make_deb(path: Path) -> None:
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w:gz") as archive:
+        files = {
+            "usr/lib/x86_64-linux-gnu/obs-modules/plugins/svg-source.so": b"fake shared library",
+            "usr/share/obs/obs-modules/plugins/svg-source/locale/en-US.ini": (
+                b"[Plugin]\nName=SVG\n"
+            ),
+        }
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+
+    members = [("debian-binary", b"2.0\n"), ("data.tar.gz", payload.getvalue())]
+    with path.open("wb") as package:
+        package.write(b"!<arch>\n")
+        for name, content in members:
+            header = (
+                f"{name + '/':<16}{0:<12}{0:<6}{0:<6}{0o100644:<8o}{len(content):<10}`\n"
+            ).encode("ascii")
+            package.write(header)
+            package.write(content)
+            if len(content) % 2:
+                package.write(b"\n")
+
+
+def test_install_registers_plugin_and_places_files_in_obs_user_layout(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    store = CatalogStore(tmp_path / "config.json")
+    package = tmp_path / "test-plugin.tar.gz"
+    _make_plugin_tarball(package)
+
+    record = PluginInstaller(store, plugin_root, system="Linux", clock=lambda: 123).install(
+        Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/"),
+        package,
+        version="1.0",
+    )
+
+    assert record.directory == "test-plugin"
+    assert (plugin_root / "test-plugin/bin/64bit/test-plugin.so").read_bytes() == b"version one"
+    assert (
+        plugin_root / "test-plugin/data/obs-plugins/test-plugin/locale/en-US.ini"
+    ).read_bytes() == b"[Plugin]\nName=Test\n"
+    manifest = InstallManifestStore(plugin_root / ".obs-plugin-manager.json")
+    assert manifest.load()["42"]["version"] == "1.0"
+    assert store.get_setting("installed_plugins") is None
+
+
+def test_install_extracts_deb_data_without_running_package_scripts(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    store = CatalogStore(tmp_path / "config.json")
+    package = tmp_path / "svg-source.deb"
+    _make_deb(package)
+
+    record = PluginInstaller(store, plugin_root, system="Linux").install(
+        Plugin("2174", "SVG Source", "https://obsproject.com/forum/resources/svg-source.2174/"),
+        package,
+        version="1.1.0",
+    )
+
+    assert (
+        plugin_root / record.directory / "bin/64bit/svg-source.so"
+    ).read_bytes() == b"fake shared library"
+    assert (
+        plugin_root / record.directory / "data/obs-modules/plugins/svg-source/locale/en-US.ini"
+    ).read_bytes() == b"[Plugin]\nName=SVG\n"
+
+
+def test_update_replaces_manager_owned_files_and_uninstall_removes_them(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    store = CatalogStore(tmp_path / "config.json")
+    plugin = Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/")
+    first_package = tmp_path / "test-plugin-1.tar.gz"
+    second_package = tmp_path / "test-plugin-2.tar.gz"
+    _make_plugin_tarball(first_package, b"version one")
+    _make_plugin_tarball(second_package, b"version two")
+    installer = PluginInstaller(store, plugin_root, system="Linux", clock=lambda: 200)
+
+    initial = installer.install(plugin, first_package, version="1.0")
+    updated = installer.update(plugin, second_package, version="2.0")
+
+    binary = plugin_root / initial.directory / "bin/64bit/test-plugin.so"
+    assert updated.directory == initial.directory
+    assert binary.read_bytes() == b"version two"
+    assert installer.list_installed()["42"].version == "2.0"
+
+    removed = installer.uninstall("42")
+
+    assert removed.record == updated
+    assert removed.preserved_files == ()
+    assert not (plugin_root / initial.directory).exists()
+    assert installer.list_installed() == {}
+
+
+def test_install_rejects_zip_path_traversal_without_writing_outside_staging(
+    tmp_path: Path,
+) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    package = tmp_path / "malicious.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("obs-plugins/64bit/test-plugin.so", b"fake binary")
+        archive.writestr("../outside.so", b"must not escape")
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
+
+    with pytest.raises(InstallError, match="unsafe path"):
+        installer.install(
+            Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/"),
+            package,
+        )
+
+    assert not (tmp_path / "outside.so").exists()
+    assert list(plugin_root.iterdir()) == []
+
+
+def test_uninstall_refuses_to_remove_a_modified_ownership_marker(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import INSTALL_MARKER, PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    store = CatalogStore(tmp_path / "config.json")
+    package = tmp_path / "test-plugin.tar.gz"
+    _make_plugin_tarball(package)
+    installer = PluginInstaller(store, plugin_root)
+    record = installer.install(
+        Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/"),
+        package,
+    )
+    marker = plugin_root / record.directory / INSTALL_MARKER
+    marker.write_text('{"plugin_id":"999","artifact_sha256":"changed"}', encoding="utf-8")
+
+    with pytest.raises(InstallError, match="Ownership marker"):
+        installer.uninstall("42")
+
+    assert (plugin_root / record.directory / "bin/64bit/test-plugin.so").is_file()
+
+
+def test_update_and_uninstall_refuse_untracked_files_in_managed_directory(
+    tmp_path: Path,
+) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    store = CatalogStore(tmp_path / "config.json")
+    plugin = Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/")
+    first_package = tmp_path / "test-plugin-1.tar.gz"
+    second_package = tmp_path / "test-plugin-2.tar.gz"
+    _make_plugin_tarball(first_package, b"known-good")
+    _make_plugin_tarball(second_package, b"replacement")
+    installer = PluginInstaller(store, plugin_root)
+    record = installer.install(plugin, first_package, version="1.0")
+    extra_file = plugin_root / record.directory / "user-notes.txt"
+    extra_file.write_text("user-owned data", encoding="utf-8")
+
+    with pytest.raises(InstallError, match="Untracked file"):
+        installer.update(plugin, second_package, version="2.0")
+    with pytest.raises(InstallError, match="Untracked file"):
+        installer.uninstall("42")
+
+    assert extra_file.read_text(encoding="utf-8") == "user-owned data"
+    assert (
+        plugin_root / record.directory / "bin/64bit/test-plugin.so"
+    ).read_bytes() == b"known-good"
+    assert installer.list_installed()["42"].version == "1.0"
+
+
+def test_update_requires_force_for_modified_owned_files(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    plugin = Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/")
+    first_package = tmp_path / "first.tar.gz"
+    second_package = tmp_path / "second.tar.gz"
+    _make_plugin_tarball(first_package, b"original")
+    _make_plugin_tarball(second_package, b"latest")
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
+    record = installer.install(plugin, first_package, version="1.0")
+    binary = plugin_root / record.directory / "bin/64bit/test-plugin.so"
+    binary.write_bytes(b"local modification")
+
+    with pytest.raises(InstallError, match="--force"):
+        installer.update(plugin, second_package, version="2.0")
+
+    updated = installer.update(plugin, second_package, version="2.0", force=True)
+
+    assert updated.version == "2.0"
+    assert binary.read_bytes() == b"latest"
+
+
+def test_uninstall_preserves_modified_owned_files_unless_forced(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    plugin = Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/")
+    package = tmp_path / "test-plugin.tar.gz"
+    _make_plugin_tarball(package)
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
+    record = installer.install(plugin, package, version="1.0")
+    binary = plugin_root / record.directory / "bin/64bit/test-plugin.so"
+    binary.write_bytes(b"user-edited binary")
+
+    result = installer.uninstall("42")
+
+    assert result.preserved_files == ("bin/64bit/test-plugin.so",)
+    assert binary.read_bytes() == b"user-edited binary"
+    assert not (plugin_root / record.directory / "data").exists()
+    assert not (plugin_root / record.directory / ".obs-plugin-manager-install.json").exists()
+    assert installer.list_installed() == {}
+
+    second = installer.install(plugin, package, version="1.0")
+    second_binary = plugin_root / second.directory / "bin/64bit/test-plugin.so"
+    second_binary.write_bytes(b"another edit")
+
+    forced_result = installer.uninstall("42", force=True)
+
+    assert forced_result.preserved_files == ()
+    assert not (plugin_root / second.directory).exists()
+
+
+def test_failed_update_keeps_the_current_install_intact(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    store = CatalogStore(tmp_path / "config.json")
+    plugin = Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/")
+    current_package = tmp_path / "current.tar.gz"
+    invalid_package = tmp_path / "invalid.tar.gz"
+    _make_plugin_tarball(current_package, b"known-good")
+    with tarfile.open(invalid_package, "w:gz") as archive:
+        content = b"not an OBS plugin"
+        entry = tarfile.TarInfo("README.txt")
+        entry.size = len(content)
+        archive.addfile(entry, io.BytesIO(content))
+    installer = PluginInstaller(store, plugin_root)
+    record = installer.install(plugin, current_package, version="1.0")
+
+    with pytest.raises(InstallError, match="shared library"):
+        installer.update(plugin, invalid_package, version="2.0")
+
+    assert (
+        plugin_root / record.directory / "bin/64bit/test-plugin.so"
+    ).read_bytes() == b"known-good"
+    assert installer.list_installed()["42"].version == "1.0"
+
+
+def test_install_does_not_overwrite_an_unmanaged_plugin_directory(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    unmanaged = plugin_root / "test-plugin"
+    unmanaged.mkdir(parents=True)
+    (unmanaged / "keep.txt").write_text("user file", encoding="utf-8")
+    package = tmp_path / "test-plugin.tar.gz"
+    _make_plugin_tarball(package)
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
+
+    record = installer.install(
+        Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/"),
+        package,
+    )
+
+    assert record.directory == "test-plugin-42"
+    assert (unmanaged / "keep.txt").read_text(encoding="utf-8") == "user file"
+
+
+def test_legacy_config_manifest_is_migrated_to_the_plugin_directory(
+    tmp_path: Path,
+) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    config_path = tmp_path / "config.json"
+    store = CatalogStore(config_path)
+    package = tmp_path / "test-plugin.tar.gz"
+    _make_plugin_tarball(package)
+    installer = PluginInstaller(store, plugin_root)
+    record = installer.install(
+        Plugin("42", "Test Plugin", "https://obsproject.com/forum/resources/test.42/"),
+        package,
+    )
+    manifest_path = plugin_root / ".obs-plugin-manager.json"
+    legacy_records = InstallManifestStore(manifest_path).load()
+    manifest_path.unlink()
+    store.set_settings({"installed_plugins": legacy_records})
+
+    migrated = PluginInstaller(store, plugin_root).list_installed()
+
+    assert migrated["42"] == record
+    assert InstallManifestStore(manifest_path).load()["42"]["title"] == "Test Plugin"
+    assert store.get_setting("installed_plugins") is None
