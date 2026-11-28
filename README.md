@@ -128,7 +128,7 @@ to stop rather than delete them. Existing untracked plugin directories are never
 
 Rules handle platform-specific asset names and plugin exceptions. By default, the app reads the
 upstream JSON file at
-`https://codeberg.org/marvin1099/OBS-Plugin-Manager/raw/branch/data/obs-plugin-platforms.json`.
+`https://codeberg.org/marvin1099/OBS-Plugin-Manager/raw/branch/main/data/obs-plugin-platforms.json`.
 Remote rules are cached for 24 hours. Change the source to either a local JSON file or an HTTPS URL:
 
 ```bash

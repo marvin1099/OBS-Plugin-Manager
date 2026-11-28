@@ -16,9 +16,7 @@ from urllib.request import Request, url2pathname, urlopen
 from obs_plugin_manager.errors import DownloadRulesError
 from obs_plugin_manager.storage import CatalogStore
 
-DEFAULT_RULES_URL = (
-    "https://codeberg.org/marvin1099/OBS-Plugin-Manager/raw/branch/data/obs-plugin-platforms.json"
-)
+DEFAULT_RULES_URL = "https://codeberg.org/marvin1099/OBS-Plugin-Manager/raw/branch/main/data/obs-plugin-platforms.json"
 RULE_CACHE_TTL = 24 * 60 * 60
 MAX_RULES_BYTES = 1_000_000
 

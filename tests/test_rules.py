@@ -126,6 +126,7 @@ def test_default_rules_source_is_upstream(tmp_path: Path) -> None:
     repository = DownloadRulesRepository(CatalogStore(tmp_path / "config.json"))
 
     assert repository.source == DEFAULT_RULES_URL
+    assert DEFAULT_RULES_URL.endswith("/raw/branch/main/data/obs-plugin-platforms.json")
 
 
 def test_local_json_rule_file_is_valid() -> None:
