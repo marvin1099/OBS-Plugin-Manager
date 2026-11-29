@@ -139,6 +139,11 @@ def test_local_json_rule_file_is_valid() -> None:
     rules = DownloadRules.from_mapping(document)
 
     assert rules.for_plugin("42", "https://github.com/example/plugin")["provider"] == "github"
+    linux_patterns = rules.for_plugin("42", "https://github.com/example/plugin")["asset_patterns"][
+        "linux"
+    ]
+    assert "*.rpm" in linux_patterns
+    assert not any("appimage" in pattern.casefold() for pattern in linux_patterns)
 
 
 def test_insecure_remote_rules_source_is_rejected(tmp_path: Path) -> None:

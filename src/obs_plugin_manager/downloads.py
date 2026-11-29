@@ -589,6 +589,16 @@ class PluginDownloadService:
         plugin, _, candidates = self.resolve_with_details(plugin_id, force_refresh_rules)
         return plugin, candidates
 
+    def resolve_source(
+        self,
+        plugin: Plugin,
+        details: PluginDetails,
+        force_refresh_rules: bool = False,
+    ) -> list[DownloadCandidate]:
+        """Resolve an explicitly supplied source without requiring a catalog resource ID."""
+        download_rules = self.rules.load(force_refresh=force_refresh_rules)
+        return self.resolver.resolve(plugin, details, download_rules)
+
     def resolve_with_details(
         self,
         plugin_id: str,
@@ -603,8 +613,7 @@ class PluginDownloadService:
                 f"Plugin {plugin_id} is not in the local catalog. Refresh the catalog first."
             )
         details = self.forum.fetch_plugin_details(plugin)
-        download_rules = self.rules.load(force_refresh=force_refresh_rules)
-        candidates = self.resolver.resolve(plugin, details, download_rules)
+        candidates = self.resolve_source(plugin, details, force_refresh_rules)
         return plugin, details, candidates
 
     def download(

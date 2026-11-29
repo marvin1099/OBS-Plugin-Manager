@@ -335,6 +335,129 @@ def test_local_archive_requires_a_local_plugin_id(tmp_path: Path, capsys) -> Non
     assert "must begin with 'local-'" in capsys.readouterr().err
 
 
+def test_install_github_repository_tracks_source_and_updates_from_latest_release(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import obs_plugin_manager.downloads as downloads
+
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "obs-plugins"
+    rules_path = tmp_path / "rules.json"
+    rules_path.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+    CatalogStore(config_path).set_settings({"download_rules_url": str(rules_path)})
+    payloads = [
+        _plugin_package(b"version one"),
+        _plugin_package(b"version two"),
+        _plugin_package(b"version three"),
+    ]
+    releases = [
+        {
+            "tag_name": f"v{index}.0",
+            "assets": [
+                {
+                    "name": "example-linux-x64.tar.gz",
+                    "browser_download_url": "https://downloads.example/example.tar.gz",
+                }
+            ],
+        }
+        for index in (1, 2, 3)
+    ]
+
+    def fetch_release(url: str, timeout: float):
+        assert url.endswith("/repos/example/plugin/releases/latest")
+        return releases.pop(0)
+
+    def open_download(request, timeout: float) -> FakeDownloadResponse:
+        return FakeDownloadResponse(payloads.pop(0), request.full_url)
+
+    class NoCatalogForum:
+        def fetch_catalog(self):
+            raise AssertionError("repository installation must not refresh the OBS catalog")
+
+        def fetch_plugin_details(self, plugin):
+            raise AssertionError("repository installation has no OBS resource page")
+
+    monkeypatch.setattr(downloads, "_fetch_json", fetch_release)
+    monkeypatch.setattr(downloads, "urlopen", open_download)
+    forum = NoCatalogForum()
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "install",
+                "https://github.com/example/plugin.git",
+                "--plugin-dir",
+                str(plugin_root),
+            ],
+            forum_client=forum,
+        )
+        == 0
+    )
+
+    manifest = InstallManifestStore(plugin_root / ".obs-plugin-manager.json")
+    records = manifest.load()
+    plugin_id = next(iter(records))
+    record = records[plugin_id]
+    assert plugin_id.startswith("repo-example-plugin-")
+    assert record["source_url"] == "https://github.com/example/plugin"
+    assert record["version"] == "v1.0"
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "update",
+                plugin_id,
+                "--plugin-dir",
+                str(plugin_root),
+            ],
+            forum_client=forum,
+        )
+        == 0
+    )
+    assert manifest.load()[plugin_id]["version"] == "v2.0"
+    assert (
+        plugin_root / records[plugin_id]["directory"] / "bin/64bit/example-plugin.so"
+    ).read_bytes() == b"version two"
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "update",
+                "--plugin-dir",
+                str(plugin_root),
+            ],
+            forum_client=forum,
+        )
+        == 0
+    )
+    assert manifest.load()[plugin_id]["version"] == "v3.0"
+    assert "Compatibility status: no OBS compatibility metadata" in capsys.readouterr().err
+
+
+def test_install_rejects_unsafe_github_repository_urls(tmp_path: Path, capsys) -> None:
+    result = main(
+        [
+            "--config",
+            str(tmp_path / "manager.json"),
+            "install",
+            "https://github.com/example/plugin/tree/main",
+            "--plugin-dir",
+            str(tmp_path / "obs-plugins"),
+        ]
+    )
+
+    assert result == 1
+    assert "form https://github.com/OWNER/REPO" in capsys.readouterr().err
+
+
 def test_version_option_prints_package_version(capsys) -> None:
     with pytest.raises(SystemExit, match="0"):
         main(["--version"])
@@ -350,6 +473,12 @@ def test_obs_version_comparison_is_advisory_and_accepts_dotted_versions(capsys) 
     _print_compatibility(PluginDetails(minimum_obs_version="30.2"), "29.1")
 
     assert "OBS 29.1 is older" in capsys.readouterr().err
+
+
+def test_compatibility_warning_checks_declared_bit_width(capsys) -> None:
+    _print_compatibility(PluginDetails(bit_versions=("32-bit",)), None, "x86_64")
+
+    assert "lists 32-bit" in capsys.readouterr().err
 
 
 def test_install_dry_run_reports_minimum_obs_version_without_blocking(

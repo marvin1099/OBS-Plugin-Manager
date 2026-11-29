@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
+import platform
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from obs_plugin_manager import __version__
 from obs_plugin_manager.catalog import SORT_FIELDS, CatalogService, ForumClient, ForumGateway
@@ -109,12 +112,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     install_parser = commands.add_parser(
         "install",
-        help="download and install a plugin into the OBS user plugin directory",
+        help="install a catalog plugin or a public GitHub repository release",
     )
     install_parser.add_argument(
         "plugin",
-        metavar="PLUGIN_ID_OR_NAME",
-        help="OBS forum resource ID or plugin name",
+        metavar="PLUGIN_ID_NAME_OR_REPOSITORY",
+        help="OBS forum resource ID/name or HTTPS public GitHub repository URL",
+    )
+    install_parser.add_argument(
+        "--name",
+        help="display name when installing directly from a repository URL",
     )
     install_parser.add_argument(
         "--asset",
@@ -194,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
         "plugin",
         nargs="?",
         metavar="PLUGIN_ID_OR_NAME",
-        help="OBS forum resource ID or plugin name (default: update all installed plugins)",
+        help="OBS forum ID/name or installed repository ID (default: update all)",
     )
     update_parser.add_argument(
         "--asset",
@@ -410,6 +417,23 @@ def main(
             print(f"Size: {artifact.size} bytes")
             _print_artifact_checksum(selected, artifact.sha256)
         elif args.command == "install":
+            if "://" in args.plugin:
+                repository_plugin, source_url = _repository_plugin(args.plugin, args.name)
+                installer = _make_installer(store, args)
+                if repository_plugin.plugin_id in installer.list_installed():
+                    raise InstallError(
+                        f"{repository_plugin.title} is already managed as installed; use update "
+                        f"{repository_plugin.plugin_id}."
+                    )
+                return _install_from_repository(
+                    repository_plugin,
+                    source_url,
+                    "install",
+                    installer,
+                    store,
+                    forum,
+                    args,
+                )
             selected_plugin = _select_catalog_plugin(args.plugin, service, args.refresh)
             if selected_plugin is None:
                 return 1
@@ -466,6 +490,22 @@ def main(
                 print("No manager-installed plugins were found.", file=sys.stderr)
                 return 1
             if args.plugin:
+                tracked_record = records.get(args.plugin)
+                if tracked_record is not None and tracked_record.source_url:
+                    plugin = Plugin(
+                        tracked_record.plugin_id,
+                        tracked_record.title,
+                        tracked_record.source_url,
+                    )
+                    return _install_from_repository(
+                        plugin,
+                        tracked_record.source_url,
+                        "update",
+                        installer,
+                        store,
+                        forum,
+                        args,
+                    )
                 selected_plugin = _select_catalog_plugin(args.plugin, service, args.refresh)
                 if selected_plugin is None:
                     return 1
@@ -482,19 +522,45 @@ def main(
                     args,
                 )
 
-            catalog = service.get_catalog(force_refresh=args.refresh)
-            _print_catalog_warning(service)
+            catalog_records = {
+                plugin_id: record
+                for plugin_id, record in records.items()
+                if not plugin_id.startswith("local-") and not record.source_url
+            }
+            catalog_plugins = {}
+            if catalog_records:
+                catalog = service.get_catalog(force_refresh=args.refresh)
+                _print_catalog_warning(service)
+                catalog_plugins = catalog.plugins
             failures = 0
             for plugin_id, record in sorted(
                 records.items(), key=lambda pair: (pair[1].title.casefold(), pair[0])
             ):
+                if record.source_url:
+                    plugin = Plugin(plugin_id, record.title, record.source_url)
+                    try:
+                        result = _install_from_repository(
+                            plugin,
+                            record.source_url,
+                            "update",
+                            installer,
+                            store,
+                            forum,
+                            args,
+                        )
+                    except OBSPluginManagerError as exc:
+                        print(f"Could not update {record.title}: {exc}", file=sys.stderr)
+                        failures += 1
+                    else:
+                        failures += result != 0
+                    continue
                 if plugin_id.startswith("local-"):
                     print(
                         f"Skipping {record.title}: locally imported archives have no catalog "
                         "release source; use install-archive --update with a new archive."
                     )
                     continue
-                plugin = catalog.plugins.get(plugin_id)
+                plugin = catalog_plugins.get(plugin_id)
                 if plugin is None:
                     failures += 1
                     print(
@@ -530,6 +596,8 @@ def main(
                 print(f"{record.title} {version} (ID: {plugin_id})")
                 print(f"  Artifact: {record.artifact_name}")
                 print(f"  Location: {path}")
+                if record.source_url:
+                    print(f"  Update source: {record.source_url}")
         elif args.command == "uninstall":
             installer = _make_installer(store, args)
             records = installer.list_installed()
@@ -642,6 +710,49 @@ def _local_plugin_id(name: str) -> str:
     return f"local-{slug or 'plugin'}"
 
 
+def _repository_plugin(repository_url: str, name: str | None = None) -> tuple[Plugin, str]:
+    try:
+        parsed = urlsplit(repository_url.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise InstallError(f"Invalid GitHub repository URL: {repository_url}") from exc
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname is None
+        or parsed.hostname.casefold() != "github.com"
+        or parsed.username is not None
+        or parsed.password is not None
+        or port is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise InstallError("Repository installs require a plain HTTPS GitHub repository URL.")
+
+    parts = [unquote(part) for part in parsed.path.split("/") if part]
+    if len(parts) != 2:
+        raise InstallError("Use a repository URL in the form https://github.com/OWNER/REPO.")
+    owner, repository = parts
+    if repository.casefold().endswith(".git"):
+        repository = repository[:-4]
+    safe_component = re.compile(r"^[A-Za-z0-9_.-]+$")
+    if (
+        not safe_component.fullmatch(owner)
+        or not safe_component.fullmatch(repository)
+        or owner in {".", ".."}
+        or repository in {".", ".."}
+    ):
+        raise InstallError("GitHub repository owner and name must be simple path components.")
+
+    canonical_url = f"https://github.com/{owner}/{repository}"
+    identity = f"{owner.casefold()}/{repository.casefold()}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:10]
+    owner_slug = re.sub(r"[^a-z0-9]+", "-", owner.casefold()).strip("-") or "owner"
+    repository_slug = re.sub(r"[^a-z0-9]+", "-", repository.casefold()).strip("-") or "repository"
+    plugin_id = f"repo-{owner_slug}-{repository_slug}-{digest}"
+    title = name.strip() if name and name.strip() else repository.replace("-", " ").title()
+    return Plugin(plugin_id, title, canonical_url), canonical_url
+
+
 def _make_installer(store: CatalogStore, args: argparse.Namespace) -> PluginInstaller:
     return PluginInstaller(
         store,
@@ -739,6 +850,88 @@ def _install_or_update(
     return 0
 
 
+def _install_from_repository(
+    plugin: Plugin,
+    source_url: str,
+    operation: str,
+    installer: PluginInstaller,
+    store: CatalogStore,
+    forum: ForumGateway,
+    args: argparse.Namespace,
+) -> int:
+    tracked_plugin, canonical_url = _repository_plugin(source_url, plugin.title)
+    if tracked_plugin.plugin_id != plugin.plugin_id:
+        raise InstallError(
+            f"Tracked repository source does not match plugin ID {plugin.plugin_id}."
+        )
+    plugin = Plugin(plugin.plugin_id, plugin.title or tracked_plugin.title, canonical_url)
+    force = bool(getattr(args, "force", False))
+    modified_files: tuple[str, ...] = ()
+    if operation == "update":
+        modified_files = installer.modified_files(plugin.plugin_id)
+        if modified_files and not force:
+            raise InstallError(
+                "Locally modified plugin files would be replaced: "
+                f"{', '.join(modified_files)}. Re-run with --force to replace them."
+            )
+
+    rules_repository, download_service = _make_download_service(store, forum, args.timeout)
+    candidates = download_service.resolve_source(
+        plugin,
+        PluginDetails(source_url=canonical_url),
+        force_refresh_rules=args.refresh_rules,
+    )
+    if rules_repository.warning:
+        print(f"Warning: {rules_repository.warning}", file=sys.stderr)
+    _print_compatibility(PluginDetails(), getattr(args, "obs_version", None))
+    candidate = _select_candidate(candidates, args.asset)
+    if candidate is None:
+        return _report_candidate_selection(candidates, args.asset)
+
+    if operation == "update":
+        current = installer.list_installed()[plugin.plugin_id]
+        target = Path(current.plugin_root) / current.directory
+    else:
+        target = installer.plugin_root / installer.planned_directory(plugin)
+    if args.dry_run:
+        version = candidate.version or "unknown version"
+        print(f"Would {operation} {plugin.title} {version} from {candidate.name}.")
+        print(f"  Repository: {canonical_url}")
+        print(f"  Target: {target}")
+        if modified_files and force:
+            print(f"  --force would replace local edits: {', '.join(modified_files)}")
+        return 0
+
+    artifact_dir = store.path.parent / "downloads" / plugin.plugin_id
+    artifact = download_service.download(candidate, artifact_dir)
+    if operation == "install":
+        record = installer.install(
+            plugin,
+            artifact.path,
+            version=candidate.version,
+            source_url=canonical_url,
+        )
+        verb = "Installed"
+    else:
+        record = installer.update(
+            plugin,
+            artifact.path,
+            version=candidate.version,
+            force=force,
+            source_url=canonical_url,
+        )
+        verb = "Updated"
+    print(f"{verb} {record.title} {record.version or '(version unknown)'} from {candidate.name}.")
+    print(f"  ID: {record.plugin_id}")
+    print(f"  Update source: {canonical_url}")
+    print(f"  Location: {Path(record.plugin_root) / record.directory}")
+    print(f"  Size: {artifact.size} bytes")
+    _print_artifact_checksum(candidate, artifact.sha256, indent="  ")
+    if modified_files and force:
+        print(f"  Replaced local edits: {', '.join(modified_files)}")
+    return 0
+
+
 def _print_uninstall_result(result: UninstallResult) -> None:
     record = result.record
     print(f"Uninstalled {record.title} from {Path(record.plugin_root) / record.directory}")
@@ -767,7 +960,41 @@ def _compare_versions(current: str, minimum: str) -> int | None:
     return (current_normalized > minimum_normalized) - (current_normalized < minimum_normalized)
 
 
-def _print_compatibility(details: PluginDetails, obs_version: str | None) -> None:
+def _bit_width(value: str) -> int | None:
+    normalized = value.casefold().replace("_", "-").replace(" ", "-")
+    if re.search(r"\b64\s*-\s*bit\b", normalized) or normalized in {
+        "x64",
+        "amd64",
+        "x86-64",
+        "arm64",
+        "aarch64",
+    }:
+        return 64
+    if re.search(r"\b32\s*-\s*bit\b", normalized) or normalized in {
+        "x86",
+        "i386",
+        "i486",
+        "i586",
+        "i686",
+    }:
+        return 32
+    return None
+
+
+def _print_compatibility(
+    details: PluginDetails,
+    obs_version: str | None,
+    host_architecture: str | None = None,
+) -> None:
+    has_metadata = bool(
+        details.supported_platforms or details.bit_versions or details.minimum_obs_version
+    )
+    if not has_metadata:
+        print(
+            "Compatibility status: no OBS compatibility metadata was available; "
+            "consult the publisher's release notes.",
+            file=sys.stderr,
+        )
     if details.supported_platforms:
         print(
             "Plugin compatibility metadata: supported platforms "
@@ -780,6 +1007,17 @@ def _print_compatibility(details: PluginDetails, obs_version: str | None) -> Non
             "Plugin compatibility metadata: architectures " + ", ".join(details.bit_versions) + ".",
             file=sys.stderr,
         )
+        declared_widths = {
+            width for value in details.bit_versions if (width := _bit_width(value)) is not None
+        }
+        machine = (host_architecture or platform.machine()).casefold()
+        host_width = _bit_width(machine)
+        if declared_widths and host_width is not None and host_width not in declared_widths:
+            print(
+                f"Compatibility warning: the plugin lists {', '.join(details.bit_versions)} "
+                f"but this machine reports {machine} ({host_width}-bit).",
+                file=sys.stderr,
+            )
     minimum = details.minimum_obs_version
     if not minimum:
         return

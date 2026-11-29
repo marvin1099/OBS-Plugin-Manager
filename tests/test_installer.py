@@ -1,4 +1,6 @@
+import gzip
 import io
+import stat
 import tarfile
 import zipfile
 from pathlib import Path
@@ -48,6 +50,45 @@ def _make_deb(path: Path) -> None:
             package.write(content)
             if len(content) % 2:
                 package.write(b"\n")
+
+
+def _cpio_entry(name: str, content: bytes, mode: int, link_count: int = 1) -> bytes:
+    encoded_name = name.encode("utf-8") + b"\x00"
+    fields = (
+        1,
+        mode,
+        0,
+        0,
+        link_count,
+        0,
+        len(content),
+        0,
+        0,
+        0,
+        0,
+        len(encoded_name),
+        0,
+    )
+    record = b"070701" + b"".join(f"{field:08x}".encode("ascii") for field in fields)
+    record += encoded_name
+    record += b"\x00" * (-len(record) % 4)
+    record += content
+    record += b"\x00" * (-len(record) % 4)
+    return record
+
+
+def _make_fake_rpm(
+    path: Path,
+    name: str,
+    content: bytes,
+    mode: int,
+    compression: str = "gzip",
+    link_count: int = 1,
+) -> None:
+    cpio = _cpio_entry(name, content, mode, link_count)
+    cpio += _cpio_entry("TRAILER!!!", b"", 0)
+    payload = gzip.compress(cpio) if compression == "gzip" else cpio
+    path.write_bytes(b"\xed\xab\xee\xdb" + b"head" + payload)
 
 
 def test_install_registers_plugin_and_places_files_in_obs_user_layout(tmp_path: Path) -> None:
@@ -119,6 +160,98 @@ def test_install_extracts_deb_data_without_running_package_scripts(tmp_path: Pat
     assert (
         plugin_root / record.directory / "data/obs-modules/plugins/svg-source/locale/en-US.ini"
     ).read_bytes() == b"[Plugin]\nName=SVG\n"
+
+
+@pytest.mark.parametrize("compression", ["gzip", "none"])
+def test_install_extracts_rpm_payload_without_running_package_scripts(
+    tmp_path: Path,
+    monkeypatch,
+    compression: str,
+) -> None:
+    import rpmfile
+
+    from obs_plugin_manager.installer import PluginInstaller
+
+    plugin_root = tmp_path / "obs-plugins"
+    package = tmp_path / "plugin.rpm"
+    payload = b"fake shared library"
+    _make_fake_rpm(
+        package,
+        "./usr/lib/obs/obs-plugins/64bit/test-plugin.so",
+        payload,
+        stat.S_IFREG | 0o755,
+        compression,
+    )
+
+    class FakeRPM:
+        data_offset = 8
+        headers = {"archive_compression": compression.encode("ascii")}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    monkeypatch.setattr(rpmfile, "open", lambda path: FakeRPM())
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
+
+    record = installer.install(
+        Plugin("42", "Test Plugin", "https://obsproject.com/resource/42"),
+        package,
+    )
+
+    assert (plugin_root / record.directory / "bin/64bit/test-plugin.so").read_bytes() == payload
+
+
+@pytest.mark.parametrize(
+    ("mode", "link_count", "content", "error"),
+    [
+        (stat.S_IFLNK | 0o777, 1, b"target.so", "symbolic link"),
+        (stat.S_IFCHR | 0o644, 1, b"", "special file"),
+        (stat.S_IFIFO | 0o644, 1, b"", "special file"),
+        (stat.S_IFREG | 0o644, 2, b"", "hard link"),
+    ],
+)
+def test_install_rejects_unsupported_rpm_entries(
+    tmp_path: Path,
+    monkeypatch,
+    mode: int,
+    link_count: int,
+    content: bytes,
+    error: str,
+) -> None:
+    import rpmfile
+
+    from obs_plugin_manager.installer import PluginInstaller
+
+    package = tmp_path / "unsafe.rpm"
+    _make_fake_rpm(
+        package,
+        "./usr/lib/obs/obs-plugins/64bit/plugin.so",
+        content,
+        mode,
+        link_count=link_count,
+    )
+
+    class FakeRPM:
+        data_offset = 8
+        headers = {"archive_compression": b"gzip"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    monkeypatch.setattr(rpmfile, "open", lambda path: FakeRPM())
+    plugin_root = tmp_path / "obs-plugins"
+    installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
+
+    with pytest.raises(InstallError, match=error):
+        installer.install(Plugin("42", "Test Plugin", ""), package)
+
+    assert list(plugin_root.iterdir()) == []
 
 
 def test_install_refuses_archives_that_require_external_install_hooks(tmp_path: Path) -> None:

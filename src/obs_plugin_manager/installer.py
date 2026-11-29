@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import bz2
+import gzip
 import hashlib
 import json
+import lzma
 import os
 import platform
 import re
@@ -29,8 +32,10 @@ INSTALL_MARKER = ".obs-plugin-manager-install.json"
 MAX_ARCHIVE_ENTRIES = 20_000
 MAX_UNPACKED_BYTES = 1_000_000_000
 MAX_COMPRESSED_BYTES = 2_000_000_000
+MAX_RPM_FILENAME_BYTES = 65_536
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9._-]+$")
 _LOCAL_PLUGIN_ID = re.compile(r"^local-[a-z0-9]+(?:-[a-z0-9]+)*$")
+_REPOSITORY_PLUGIN_ID = re.compile(r"^repo-[a-z0-9]+(?:-[a-z0-9]+)*-[a-f0-9]{10}$")
 
 
 def default_plugin_directory(system: str | None = None) -> Path:
@@ -63,6 +68,7 @@ class InstallRecord:
     owned_files: tuple[str, ...]
     owned_directories: tuple[str, ...]
     owned_file_hashes: tuple[tuple[str, str], ...]
+    source_url: str | None = None
 
     @classmethod
     def from_mapping(cls, plugin_id: str, value: Mapping[str, Any]) -> InstallRecord:
@@ -72,6 +78,9 @@ class InstallRecord:
                 value.get("owned_directories", []), "owned_directories"
             )
             owned_file_hashes = _recorded_hashes(value.get("owned_file_hashes", {}))
+            source_url = value.get("source_url")
+            if source_url is not None and not isinstance(source_url, str):
+                raise InstallError("Invalid source URL in installed plugin manifest.")
             if not {path for path, _ in owned_file_hashes}.issubset(owned_files):
                 raise InstallError("Owned file hashes do not match the manifest's file list.")
             return cls(
@@ -86,6 +95,7 @@ class InstallRecord:
                 owned_files=owned_files,
                 owned_directories=owned_directories,
                 owned_file_hashes=owned_file_hashes,
+                source_url=source_url,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise InstallError(f"Invalid install record for plugin {plugin_id}.") from exc
@@ -102,6 +112,7 @@ class InstallRecord:
             "owned_files": list(self.owned_files),
             "owned_directories": list(self.owned_directories),
             "owned_file_hashes": dict(self.owned_file_hashes),
+            "source_url": self.source_url,
         }
 
 
@@ -171,6 +182,7 @@ class PluginInstaller:
         plugin: Plugin,
         archive: Path,
         version: str | None = None,
+        source_url: str | None = None,
     ) -> InstallRecord:
         self._validate_plugin_id(plugin.plugin_id)
         if plugin.plugin_id in self.list_installed():
@@ -181,7 +193,15 @@ class PluginInstaller:
         destination = self.plugin_root / directory
 
         with self._prepared_plugin(archive) as staged:
-            record = self._record(plugin, directory, archive, package_hash, version, staged)
+            record = self._record(
+                plugin,
+                directory,
+                archive,
+                package_hash,
+                version,
+                staged,
+                source_url,
+            )
             _write_marker(staged, record)
             try:
                 os.replace(staged, destination)
@@ -219,6 +239,7 @@ class PluginInstaller:
         archive: Path,
         version: str | None = None,
         force: bool = False,
+        source_url: str | None = None,
     ) -> InstallRecord:
         self._validate_plugin_id(plugin.plugin_id)
         records = self.list_installed()
@@ -248,6 +269,7 @@ class PluginInstaller:
                 package_hash,
                 version,
                 staged,
+                source_url if source_url is not None else current.source_url,
             )
             _write_marker(staged, record)
             backup = self._temporary_sibling(destination, "update-backup")
@@ -406,6 +428,7 @@ class PluginInstaller:
         package_hash: str,
         version: str | None,
         staged: Path,
+        source_url: str | None = None,
     ) -> InstallRecord:
         owned_files, owned_directories, owned_file_hashes = _tree_ownership(staged)
         return InstallRecord(
@@ -420,14 +443,19 @@ class PluginInstaller:
             owned_files=owned_files,
             owned_directories=owned_directories,
             owned_file_hashes=owned_file_hashes,
+            source_url=source_url,
         )
 
     @staticmethod
     def _validate_plugin_id(plugin_id: str) -> None:
-        if not plugin_id.isdecimal() and not _LOCAL_PLUGIN_ID.fullmatch(plugin_id):
+        if (
+            not plugin_id.isdecimal()
+            and not _LOCAL_PLUGIN_ID.fullmatch(plugin_id)
+            and not _REPOSITORY_PLUGIN_ID.fullmatch(plugin_id)
+        ):
             raise InstallError(
                 "Plugin IDs must be numeric OBS forum resource IDs or safe local IDs "
-                "beginning with 'local-'."
+                "beginning with 'local-', or stable GitHub repository IDs."
             )
 
     def _save_record(self, record: InstallRecord) -> None:
@@ -751,6 +779,176 @@ def _extract_deb(path: Path, destination: Path) -> None:
     raise InstallError("Debian package does not contain a supported data.tar archive.")
 
 
+class _CountingReader:
+    """Track decompressed CPIO offsets while exposing exact reads and skips."""
+
+    def __init__(self, source: BinaryIO) -> None:
+        self.source = source
+        self.position = 0
+
+    def read(self, size: int) -> bytes:
+        value = self.source.read(size)
+        self.position += len(value)
+        return value
+
+    def read_exact(self, size: int) -> bytes:
+        chunks = bytearray()
+        while len(chunks) < size:
+            chunk = self.read(size - len(chunks))
+            if not chunk:
+                raise InstallError("RPM contains a truncated CPIO payload.")
+            chunks.extend(chunk)
+        return bytes(chunks)
+
+    def skip(self, size: int) -> None:
+        remaining = size
+        while remaining:
+            chunk = self.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise InstallError("RPM contains a truncated CPIO payload.")
+            remaining -= len(chunk)
+
+
+class _LimitedReader:
+    """Expose only one CPIO member's payload to the bounded file copier."""
+
+    def __init__(self, source: _CountingReader, size: int) -> None:
+        self.source = source
+        self.remaining = size
+
+    def read(self, size: int = -1) -> bytes:
+        if self.remaining <= 0:
+            return b""
+        chunk = self.source.read(self.remaining if size < 0 else min(size, self.remaining))
+        self.remaining -= len(chunk)
+        return chunk
+
+
+@contextmanager
+def _rpm_payload_stream(path: Path, offset: int, compression: bytes | str) -> Iterator[BinaryIO]:
+    with path.open("rb") as package:
+        package.seek(offset)
+        codec = (
+            compression.decode("ascii", errors="strict")
+            if isinstance(compression, bytes)
+            else compression
+        )
+        if codec in {"", "gzip"}:
+            with gzip.GzipFile(fileobj=package, mode="rb") as payload:
+                yield payload
+        elif codec in {"none", "uncompressed", "ufdio"}:
+            yield package
+        elif codec == "bzip2":
+            with bz2.BZ2File(package, mode="rb") as payload:
+                yield payload
+        elif codec in {"xz", "lzma"}:
+            with lzma.LZMAFile(package, mode="rb") as payload:
+                yield payload
+        elif codec == "zstd":
+            try:
+                import zstandard
+            except ImportError as exc:
+                raise InstallError(
+                    "Zstandard-compressed RPMs require the zstandard package."
+                ) from exc
+            with zstandard.ZstdDecompressor().stream_reader(package, closefd=False) as payload:
+                yield payload
+        else:
+            raise InstallError(f"Unsupported RPM payload compression: {codec!r}.")
+
+
+def _extract_newc_cpio(payload: BinaryIO, destination: Path) -> None:
+    reader = _CountingReader(payload)
+    budget = [0]
+    seen: dict[str, int] = {}
+    entries = 0
+    while True:
+        header = reader.read(110)
+        if not header:
+            raise InstallError("RPM CPIO payload has no trailer entry.")
+        if len(header) != 110 or header[:6] != b"070701":
+            raise InstallError("RPM contains an unsupported or invalid CPIO payload.")
+        try:
+            fields = [int(header[index : index + 8], 16) for index in range(6, 110, 8)]
+            mode = fields[1]
+            link_count = fields[4]
+            file_size = fields[6]
+            name_size = fields[11]
+        except ValueError as exc:
+            raise InstallError("RPM CPIO header contains invalid numeric fields.") from exc
+        if not 1 <= name_size <= MAX_RPM_FILENAME_BYTES:
+            raise InstallError("RPM CPIO entry has an invalid filename length.")
+
+        raw_name = reader.read_exact(name_size)
+        if not raw_name.endswith(b"\x00") or b"\x00" in raw_name[:-1]:
+            raise InstallError("RPM CPIO entry contains an invalid filename.")
+        try:
+            name = raw_name[:-1].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise InstallError("RPM CPIO entry filename is not valid UTF-8.") from exc
+        reader.skip((-reader.position) % 4)
+
+        if name == "TRAILER!!!":
+            if file_size:
+                raise InstallError("RPM CPIO trailer unexpectedly contains file data.")
+            return
+
+        entries += 1
+        if entries > MAX_ARCHIVE_ENTRIES:
+            raise InstallError("Plugin RPM contains too many entries.")
+        while name.startswith("./"):
+            name = name[2:]
+        if name in {"", "."}:
+            if file_size:
+                raise InstallError("RPM CPIO root entry unexpectedly contains file data.")
+            continue
+
+        file_type = stat.S_IFMT(mode)
+        if file_type == stat.S_IFLNK:
+            raise InstallError(f"Plugin RPM contains an unsupported symbolic link: {name}")
+        if file_type not in {stat.S_IFDIR, stat.S_IFREG}:
+            raise InstallError(f"Plugin RPM contains an unsupported special file: {name}")
+        if file_type == stat.S_IFREG and link_count > 1:
+            raise InstallError(f"Plugin RPM contains an unsupported hard link: {name}")
+
+        target = _archive_path(destination, name, destination)
+        key = name.replace("\\", "/").casefold()
+        previous_type = seen.get(key)
+        if previous_type is not None and not (previous_type == file_type == stat.S_IFDIR):
+            raise InstallError(f"Plugin RPM contains duplicate path {name!r}.")
+        seen[key] = file_type
+
+        if file_type == stat.S_IFDIR:
+            if file_size:
+                raise InstallError(f"RPM directory entry unexpectedly contains data: {name}")
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source = _LimitedReader(reader, file_size)
+            _copy_limited(source, target, budget, file_size)
+            target.chmod(0o755 if mode & 0o111 else 0o644)
+        reader.skip((-reader.position) % 4)
+
+
+def _extract_rpm(path: Path, destination: Path) -> None:
+    """Extract a bounded RPM CPIO payload without installing the package or running scripts."""
+    try:
+        import rpmfile
+    except ImportError as exc:
+        raise InstallError("RPM support requires the rpmfile package.") from exc
+
+    try:
+        with rpmfile.open(path) as archive:
+            offset = archive.data_offset
+            compression = archive.headers.get("archive_compression", b"")
+        with _rpm_payload_stream(path, offset, compression) as payload:
+            _extract_newc_cpio(payload, destination)
+    except InstallError:
+        raise
+    except Exception as exc:
+        raise InstallError(f"Invalid or unsupported RPM package {path}: {exc}") from exc
+
+
 def _extract_package(archive: Path, destination: Path) -> None:
     try:
         size = archive.stat().st_size
@@ -762,6 +960,8 @@ def _extract_package(archive: Path, destination: Path) -> None:
         signature = package.read(8)
     if signature == b"!<arch>\n":
         _extract_deb(archive, destination)
+    elif signature.startswith(b"\xed\xab\xee\xdb"):
+        _extract_rpm(archive, destination)
     elif zipfile.is_zipfile(archive):
         _extract_zip(archive, destination)
     else:
@@ -770,7 +970,8 @@ def _extract_package(archive: Path, destination: Path) -> None:
                 _extract_tar(tar_archive, destination)
         except tarfile.TarError as exc:
             raise InstallError(
-                "Unsupported plugin package; use a ZIP, TAR, TAR.GZ, TAR.XZ, or Debian package."
+                "Unsupported plugin package; use a ZIP, TAR, TAR.GZ, TAR.XZ, Debian, or RPM "
+                "package."
             ) from exc
 
 

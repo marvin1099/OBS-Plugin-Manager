@@ -95,6 +95,34 @@ def test_exclude_patterns_do_not_drop_plugins_with_source_in_their_name() -> Non
     assert [candidate.name for candidate in candidates] == ["svg-source-1.1.0-x86_64-linux-gnu.deb"]
 
 
+def test_linux_default_rules_select_rpm_but_not_appimage() -> None:
+    release = {
+        "assets": [
+            {
+                "name": "plugin-linux-x64.rpm",
+                "browser_download_url": "https://downloads.example/plugin.rpm",
+            },
+            {
+                "name": "plugin-linux-x64.AppImage",
+                "browser_download_url": "https://downloads.example/plugin.AppImage",
+            },
+        ]
+    }
+    resolver = DownloadResolver(
+        system="Linux",
+        architecture="x86_64",
+        json_fetcher=lambda url: release,
+    )
+
+    candidates = resolver.resolve(
+        Plugin("42", "Example Plugin", "https://obsproject.com/resource/42"),
+        PluginDetails(source_url="https://github.com/example/plugin"),
+        DownloadRules.builtin(),
+    )
+
+    assert [candidate.name for candidate in candidates] == ["plugin-linux-x64.rpm"]
+
+
 def test_legacy_upstream_rules_keep_new_linux_package_fallbacks() -> None:
     resolver = DownloadResolver(system="Linux", architecture="x86_64")
     rules = DownloadRules.from_mapping(

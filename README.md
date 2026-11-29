@@ -15,6 +15,10 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
+GitHub Actions runs these checks and builds the package on pushes to the mirrored `main` branch.
+Codeberg remains the canonical repository, so mirror CI reports after synchronization rather than
+gating a Codeberg merge.
+
 Run directly with:
 
 ```bash
@@ -28,8 +32,11 @@ uv run obs-plugin-manager download "Audio Plugin"
 uv run obs-plugin-manager installed
 uv run obs-plugin-manager install "Audio Plugin" --dry-run
 uv run obs-plugin-manager install "Audio Plugin"
+uv run obs-plugin-manager install https://github.com/owner/obs-plugin --dry-run
+uv run obs-plugin-manager install https://github.com/owner/obs-plugin
 uv run obs-plugin-manager install-archive ./plugin.tar.gz --name "Local Plugin" --version 1.2
 uv run obs-plugin-manager update 123
+uv run obs-plugin-manager update repo-owner-obs-plugin-a1b2c3d4e5
 uv run obs-plugin-manager update
 uv run obs-plugin-manager uninstall 123
 ```
@@ -77,12 +84,28 @@ package in the user plugin directory.
 
 The current implementation installs to the Linux per-user OBS plugin directory
 (`~/.config/obs-studio/plugins`, or `$XDG_CONFIG_HOME/obs-studio/plugins`). It accepts supported
-ZIP, TAR/TAR.GZ/TAR.XZ, and Debian packages that contain a recognizable 64-bit Linux OBS plugin
-layout. Debian package scripts are never run. Unsupported layouts fail without replacing an
-existing install.
+ZIP, TAR/TAR.GZ/TAR.XZ, Debian, and RPM packages that contain a recognizable 64-bit Linux OBS plugin
+layout. Debian and RPM package scripts are never run. AppImages are not treated as OBS plugin
+packages. RPM symlinks, hard links, and special files are rejected rather than materialized.
+Unsupported layouts fail without replacing an existing install.
 
-For a plugin that is not listed in the OBS resource catalog, `install-archive` imports a local
-archive through the same safe installer and records it under a `local-...` ID:
+For a plugin not listed in the OBS resource catalog, install from a GitHub repository's latest
+release:
+
+```bash
+uv run obs-plugin-manager install https://github.com/owner/obs-plugin --dry-run
+uv run obs-plugin-manager install https://github.com/owner/obs-plugin
+uv run obs-plugin-manager update repo-owner-obs-plugin-a1b2c3d4e5
+```
+
+Passing a GitHub repository URL to `install` uses a compatible release asset; it does not clone the
+repository, build source, or run repository code. The manager records the repository URL and release
+version, and `update` checks that repository's latest release. The generated ID is printed by
+`install` and listed by `installed`. Repository installs do not have OBS forum compatibility
+metadata, so review the publisher's release notes.
+
+`install-archive` remains a manual import path for a local archive that has no supported release
+source. It records the archive under a `local-...` ID:
 
 ```bash
 uv run obs-plugin-manager install-archive ./plugin.tar.gz --name "Local Plugin" --version 1.2
@@ -91,8 +114,8 @@ uv run obs-plugin-manager install-archive ./plugin-update.tar.gz --name "Local P
 ```
 
 The command does not download or execute the archive. Local imports are listed and can be
-uninstalled normally; they are skipped by catalog-based `update` and must be updated with another
-local archive. Their archive SHA-256 is recorded in the install manifest.
+uninstalled normally; they are not automatically updated. Update one manually by importing a new
+archive with the same ID and `--update`.
 
 ```bash
 uv run obs-plugin-manager install "Scale To Sound"
@@ -106,12 +129,15 @@ uv run obs-plugin-manager uninstall "Scale To Sound" --force
 
 Names are matched by exact title, then title prefix, then substring; when multiple plugins match,
 the command prompts for a choice on a terminal. Non-interactive ambiguity is reported with
-candidate IDs instead of prompting. `installed` lists manager-tracked versions, artifacts, and
-paths. `update` updates every managed plugin; pass an ID or name to update just one. `--dry-run`
-resolves and displays an install/update plan without downloading or changing files.
-The installer reports compatibility metadata from the OBS resource page. Use
-`--obs-version VERSION` to compare a plugin's stated minimum OBS version; this check is advisory and
-does not block installation.
+candidate IDs instead of prompting. `installed` lists manager-tracked versions, artifacts, update
+sources, and paths. `update` updates every catalog- or repository-backed plugin; local archive
+imports are skipped. Pass an ID or name to update just one. `--dry-run` resolves and displays an
+install/update plan without downloading or changing files.
+
+The installer reports available platform and architecture metadata and warns when a declared bit
+width differs from the host. Use `--obs-version VERSION` to compare a plugin's stated minimum OBS
+version. These checks are advisory; missing metadata does not imply compatibility, and no check
+guarantees that third-party plugin code will work at runtime.
 
 Install ownership is stored separately from the catalog in
 `<plugin directory>/.obs-plugin-manager.json` (override with `--state-file`). Older ownership
@@ -147,7 +173,7 @@ Plugin rules override host rules, which override defaults:
   "schema_version": 1,
   "defaults": {
     "asset_patterns": {
-      "linux": ["*linux*{arch}*.zip", "*linux*.deb", "*.zip"]
+      "linux": ["*linux*{arch}*.zip", "*linux*.deb", "*linux*.rpm", "*.zip"]
     },
     "exclude_patterns": ["*source*.zip", "*source*.tar.*", "*debug*", "*.pdb"],
     "allow_repository_files": false
@@ -184,9 +210,9 @@ SHA-256 value; omit the `sha256` field when no checksum is available.
 
 ## Planned work
 
-1. Add Windows and macOS installation layouts.
-2. Expand package-format support and add more real-world archive fixtures.
-3. Improve installer recovery and expand compatibility checks beyond forum metadata.
+1. Add Windows and macOS installation layouts with platform-specific fixtures.
+2. Add other repository providers when there is a concrete release-source use case.
+3. Improve crash recovery and expand compatibility data beyond forum metadata.
 
 Plugin packages are third-party code. Installation only places package files; it does not execute
 or verify their behavior.
