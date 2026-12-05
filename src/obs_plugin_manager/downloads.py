@@ -386,7 +386,14 @@ class DownloadResolver:
             branch = "main"
         tree_url = f"{repository_api}/git/trees/{quote(branch, safe='/')}?recursive=1"
         tree = self.json_fetcher(tree_url)
-        entries = tree.get("tree", []) if isinstance(tree, Mapping) else []
+        if not isinstance(tree, Mapping):
+            return []
+        if tree.get("truncated") is True:
+            raise DownloadResolutionError(
+                f"GitHub repository tree for {owner}/{repository} was truncated; "
+                "refusing to resolve files from incomplete results."
+            )
+        entries = tree.get("tree", [])
         if not isinstance(entries, Sequence) or isinstance(entries, str):
             return []
 

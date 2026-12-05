@@ -292,6 +292,42 @@ def test_resolver_uses_repository_binary_files_only_when_rule_allows_it() -> Non
     assert candidates[0].url.endswith("/main/build/plugin.so")
 
 
+def test_resolver_rejects_truncated_github_repository_tree() -> None:
+    def json_fetcher(url: str) -> dict | None:
+        if url.endswith("/releases/latest"):
+            return None
+        if url.endswith("/repos/example/plugin"):
+            return {"default_branch": "main"}
+        if "/git/trees/" in url:
+            return {
+                "truncated": True,
+                "tree": [{"type": "blob", "path": "release/plugin.so"}],
+            }
+        raise AssertionError(f"Unexpected API URL: {url}")
+
+    resolver = DownloadResolver(
+        system="Linux",
+        architecture="x86_64",
+        json_fetcher=json_fetcher,
+    )
+    rules = DownloadRules.from_mapping(
+        {
+            "schema_version": 1,
+            "defaults": {
+                "allow_repository_files": True,
+                "repository_file_patterns": {"linux": ["*.so"]},
+            },
+        }
+    )
+
+    with pytest.raises(DownloadResolutionError, match="tree.*truncated"):
+        resolver.resolve(
+            Plugin("42", "Plugin", "https://obsproject.com/resource/42"),
+            PluginDetails(source_url="https://github.com/example/plugin"),
+            rules,
+        )
+
+
 class FakeResponse(BytesIO):
     def __init__(self, payload: bytes, content_type: str, url: str, filename: str | None = None):
         super().__init__(payload)

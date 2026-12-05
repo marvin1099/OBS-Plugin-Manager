@@ -1,15 +1,35 @@
 # OBS Plugin Manager
 
-A cross-platform command-line tool for finding OBS Studio plugins and downloading release
-artifacts. The current installer supports Linux user plugin directories; it does not run OBS or
-execute plugin binaries.
+Find OBS Studio plugins, download compatible release files, and manage installations from the
+command line.
 
-## Development
+## Platform support
 
-Requires Python 3.10 or newer and [uv](https://docs.astral.sh/uv/).
+Cross-platform plugin management is the goal. Plugin discovery and release downloads are
+platform-aware, but installing, updating, and uninstalling currently support Linux per-user OBS
+plugin directories only. Windows and macOS installation support are planned.
+
+The manager does not launch OBS or execute plugin binaries.
+
+## Quick start
+
+Requires Python 3.10 or newer and [uv](https://docs.astral.sh/uv/). From a source checkout:
 
 ```bash
 uv sync
+uv run obs-plugin-manager --help
+uv run obs-plugin-manager search audio --sort stars
+uv run obs-plugin-manager install "Audio Plugin" --dry-run
+```
+
+The dry run shows the proposed install without downloading files or changing your plugin
+directory. Review the plan before running `install` without `--dry-run`.
+
+## Development
+
+Run the test and style checks with:
+
+```bash
 uv run pytest
 uv run ruff check .
 uv run ruff format --check .
@@ -18,28 +38,6 @@ uv run ruff format --check .
 GitHub Actions runs these checks and builds the package on pushes to the mirrored `main` branch.
 Codeberg remains the canonical repository, so mirror CI reports after synchronization rather than
 gating a Codeberg merge.
-
-Run directly with:
-
-```bash
-uv run obs-plugin-manager --help
-uv run obs-plugin-manager --version
-uv run obs-plugin-manager refresh
-uv run obs-plugin-manager search audio --sort stars
-uv run obs-plugin-manager show 123
-uv run obs-plugin-manager download 123
-uv run obs-plugin-manager download "Audio Plugin"
-uv run obs-plugin-manager installed
-uv run obs-plugin-manager install "Audio Plugin" --dry-run
-uv run obs-plugin-manager install "Audio Plugin"
-uv run obs-plugin-manager install https://github.com/owner/obs-plugin --dry-run
-uv run obs-plugin-manager install https://github.com/owner/obs-plugin
-uv run obs-plugin-manager install-archive ./plugin.tar.gz --name "Local Plugin" --version 1.2
-uv run obs-plugin-manager update 123
-uv run obs-plugin-manager update repo-owner-obs-plugin-a1b2c3d4e5
-uv run obs-plugin-manager update
-uv run obs-plugin-manager uninstall 123
-```
 
 The catalog cache and download-rule settings are stored in the platform's standard user
 configuration directory under `obs-plugin-manager/obs-plugin-manager.json`. Catalog commands
@@ -86,7 +84,8 @@ The current implementation installs to the Linux per-user OBS plugin directory
 (`~/.config/obs-studio/plugins`, or `$XDG_CONFIG_HOME/obs-studio/plugins`). It accepts supported
 ZIP, TAR/TAR.GZ/TAR.XZ, Debian, and RPM packages that contain a recognizable 64-bit Linux OBS plugin
 layout. Debian and RPM package scripts are never run. AppImages are not treated as OBS plugin
-packages. RPM symlinks, hard links, and special files are rejected rather than materialized.
+packages. RPM architecture metadata is checked against the host, and symlinks, hard links, and
+special files are rejected rather than materialized.
 Unsupported layouts fail without replacing an existing install.
 
 For a plugin not listed in the OBS resource catalog, install from a GitHub repository's latest

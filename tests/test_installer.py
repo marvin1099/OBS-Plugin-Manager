@@ -1,5 +1,7 @@
+import bz2
 import gzip
 import io
+import lzma
 import stat
 import tarfile
 import zipfile
@@ -87,7 +89,22 @@ def _make_fake_rpm(
 ) -> None:
     cpio = _cpio_entry(name, content, mode, link_count)
     cpio += _cpio_entry("TRAILER!!!", b"", 0)
-    payload = gzip.compress(cpio) if compression == "gzip" else cpio
+    if compression == "gzip":
+        payload = gzip.compress(cpio)
+    elif compression == "bzip2":
+        payload = bz2.compress(cpio)
+    elif compression == "xz":
+        payload = lzma.compress(cpio)
+    elif compression == "lzma":
+        payload = lzma.compress(cpio, format=lzma.FORMAT_ALONE)
+    elif compression == "zstd":
+        import zstandard
+
+        payload = zstandard.ZstdCompressor().compress(cpio)
+    elif compression in {"none", "uncompressed", "ufdio"}:
+        payload = cpio
+    else:
+        raise ValueError(f"Unsupported test RPM compression: {compression}")
     path.write_bytes(b"\xed\xab\xee\xdb" + b"head" + payload)
 
 
@@ -162,7 +179,10 @@ def test_install_extracts_deb_data_without_running_package_scripts(tmp_path: Pat
     ).read_bytes() == b"[Plugin]\nName=SVG\n"
 
 
-@pytest.mark.parametrize("compression", ["gzip", "none"])
+@pytest.mark.parametrize(
+    "compression",
+    ["gzip", "bzip2", "xz", "lzma", "zstd", "none", "uncompressed", "ufdio"],
+)
 def test_install_extracts_rpm_payload_without_running_package_scripts(
     tmp_path: Path,
     monkeypatch,
@@ -185,7 +205,7 @@ def test_install_extracts_rpm_payload_without_running_package_scripts(
 
     class FakeRPM:
         data_offset = 8
-        headers = {"archive_compression": compression.encode("ascii")}
+        headers = {"archive_compression": compression.encode("ascii"), "arch": b"x86_64"}
 
         def __enter__(self):
             return self
@@ -202,6 +222,46 @@ def test_install_extracts_rpm_payload_without_running_package_scripts(
     )
 
     assert (plugin_root / record.directory / "bin/64bit/test-plugin.so").read_bytes() == payload
+
+
+def test_install_rejects_rpm_for_a_different_host_architecture(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import rpmfile
+
+    from obs_plugin_manager.installer import PluginInstaller
+
+    package = tmp_path / "arm-plugin.rpm"
+    _make_fake_rpm(
+        package,
+        "./usr/lib/obs/obs-plugins/64bit/test-plugin.so",
+        b"fake shared library",
+        stat.S_IFREG | 0o755,
+    )
+
+    class FakeRPM:
+        data_offset = 8
+        headers = {"archive_compression": b"gzip", "arch": b"aarch64"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    monkeypatch.setattr(rpmfile, "open", lambda path: FakeRPM())
+    plugin_root = tmp_path / "obs-plugins"
+    installer = PluginInstaller(
+        CatalogStore(tmp_path / "config.json"),
+        plugin_root,
+        architecture="x86_64",
+    )
+
+    with pytest.raises(InstallError, match="does not match host architecture 'x86_64'"):
+        installer.install(Plugin("42", "Test Plugin", ""), package)
+
+    assert list(plugin_root.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -236,7 +296,7 @@ def test_install_rejects_unsupported_rpm_entries(
 
     class FakeRPM:
         data_offset = 8
-        headers = {"archive_compression": b"gzip"}
+        headers = {"archive_compression": b"gzip", "arch": b"x86_64"}
 
         def __enter__(self):
             return self

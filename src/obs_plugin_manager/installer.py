@@ -33,6 +33,11 @@ MAX_ARCHIVE_ENTRIES = 20_000
 MAX_UNPACKED_BYTES = 1_000_000_000
 MAX_COMPRESSED_BYTES = 2_000_000_000
 MAX_RPM_FILENAME_BYTES = 65_536
+_RPM_ARCH_ALIASES = {
+    "amd64": "x86_64",
+    "x64": "x86_64",
+    "arm64": "aarch64",
+}
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9._-]+$")
 _LOCAL_PLUGIN_ID = re.compile(r"^local-[a-z0-9]+(?:-[a-z0-9]+)*$")
 _REPOSITORY_PLUGIN_ID = re.compile(r"^repo-[a-z0-9]+(?:-[a-z0-9]+)*-[a-f0-9]{10}$")
@@ -134,6 +139,7 @@ class PluginInstaller:
         system: str | None = None,
         clock: Callable[[], float] = time.time,
         manifest_path: Path | None = None,
+        architecture: str | None = None,
     ) -> None:
         self.store = store
         self.plugin_root = Path(plugin_root).expanduser()
@@ -141,6 +147,7 @@ class PluginInstaller:
             manifest_path or (self.plugin_root / ".obs-plugin-manager.json")
         )
         self.system = system or platform.system()
+        self.architecture = architecture or platform.machine()
         self.clock = clock
         if self.system.casefold() != "linux":
             raise InstallError(
@@ -407,7 +414,7 @@ class PluginInstaller:
                 staged = work / "plugin"
                 extracted.mkdir()
                 try:
-                    _extract_package(Path(archive), extracted)
+                    _extract_package(Path(archive), extracted, self.architecture)
                     _reject_external_install_hooks(extracted)
                     _build_plugin_layout(extracted, staged, self.system)
                 except InstallError:
@@ -930,7 +937,39 @@ def _extract_newc_cpio(payload: BinaryIO, destination: Path) -> None:
         reader.skip((-reader.position) % 4)
 
 
-def _extract_rpm(path: Path, destination: Path) -> None:
+def _normalize_rpm_architecture(value: bytes | str) -> str:
+    try:
+        architecture = (
+            (value.decode("ascii", errors="strict") if isinstance(value, bytes) else value)
+            .strip()
+            .casefold()
+        )
+    except UnicodeDecodeError as exc:
+        raise InstallError("RPM package has an invalid architecture tag.") from exc
+    if not architecture:
+        raise InstallError("RPM package does not declare an architecture.")
+    return _RPM_ARCH_ALIASES.get(architecture, architecture)
+
+
+def _validate_rpm_architecture(package_arch: Any, host_architecture: str) -> None:
+    if not isinstance(package_arch, (bytes, str)):
+        raise InstallError("RPM package does not declare an architecture.")
+    normalized_package_arch = _normalize_rpm_architecture(package_arch)
+    if normalized_package_arch == "noarch":
+        return
+    normalized_host_arch = _normalize_rpm_architecture(host_architecture)
+    if normalized_package_arch != normalized_host_arch:
+        raise InstallError(
+            f"RPM package architecture {normalized_package_arch!r} does not match "
+            f"host architecture {normalized_host_arch!r}."
+        )
+
+
+def _extract_rpm(
+    path: Path,
+    destination: Path,
+    host_architecture: str | None = None,
+) -> None:
     """Extract a bounded RPM CPIO payload without installing the package or running scripts."""
     try:
         import rpmfile
@@ -941,6 +980,10 @@ def _extract_rpm(path: Path, destination: Path) -> None:
         with rpmfile.open(path) as archive:
             offset = archive.data_offset
             compression = archive.headers.get("archive_compression", b"")
+            _validate_rpm_architecture(
+                archive.headers.get("arch"),
+                host_architecture or platform.machine(),
+            )
         with _rpm_payload_stream(path, offset, compression) as payload:
             _extract_newc_cpio(payload, destination)
     except InstallError:
@@ -949,7 +992,11 @@ def _extract_rpm(path: Path, destination: Path) -> None:
         raise InstallError(f"Invalid or unsupported RPM package {path}: {exc}") from exc
 
 
-def _extract_package(archive: Path, destination: Path) -> None:
+def _extract_package(
+    archive: Path,
+    destination: Path,
+    host_architecture: str | None = None,
+) -> None:
     try:
         size = archive.stat().st_size
     except OSError as exc:
@@ -961,7 +1008,7 @@ def _extract_package(archive: Path, destination: Path) -> None:
     if signature == b"!<arch>\n":
         _extract_deb(archive, destination)
     elif signature.startswith(b"\xed\xab\xee\xdb"):
-        _extract_rpm(archive, destination)
+        _extract_rpm(archive, destination, host_architecture)
     elif zipfile.is_zipfile(archive):
         _extract_zip(archive, destination)
     else:
