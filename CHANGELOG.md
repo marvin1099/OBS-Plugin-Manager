@@ -12,6 +12,7 @@ resolving release artifacts, and managing supported Linux installations.
 - Track installed plugins and update or uninstall manager-owned files while detecting local edits.
 - Safely inspect supported ZIP, TAR, Debian, and RPM packages without running package scripts or
   plugin binaries.
+- Provide a standalone Python zipapp and a SHA-256 checksum for direct use.
 
 ### Limitations
 

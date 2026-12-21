@@ -26,8 +26,9 @@ The dry run shows the proposed install without downloading files or changing you
 directory. Review the plan before running `install` without `--dry-run`.
 
 The v0.1.0 pre-release also includes a standalone Python zipapp. Download the
-[`.pyz` file from Codeberg](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.1.0/obs_plugin_manager-0.1.0.pyz)
-and run it with Python 3.10 or newer:
+[`.pyz` file](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.1.0/obs_plugin_manager-0.1.0.pyz)
+and its [SHA-256 checksum](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.1.0/obs_plugin_manager-0.1.0.pyz.sha256).
+Run it with Python 3.10 or newer:
 
 ```bash
 python3 obs_plugin_manager-0.1.0.pyz --help
