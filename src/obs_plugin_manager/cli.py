@@ -483,6 +483,7 @@ def main(
             print(f"  Artifact: {record.artifact_name}")
             print(f"  Location: {Path(record.plugin_root) / record.directory}")
             print(f"  SHA-256: {record.artifact_sha256}")
+            _print_retained_backups(installer)
         elif args.command == "update":
             installer = _make_installer(store, args)
             records = installer.list_installed()
@@ -586,6 +587,7 @@ def main(
         elif args.command == "installed":
             installer = _make_installer(store, args)
             records = installer.list_installed()
+            _print_retained_backups(installer)
             if not records:
                 print("No manager-installed plugins.")
             for plugin_id, record in sorted(
@@ -632,6 +634,7 @@ def main(
                 return 0
             result = installer.uninstall(selected_plugin.plugin_id, force=args.force)
             _print_uninstall_result(result)
+            _print_retained_backups(installer)
         return 0
     except AmbiguousPluginError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -791,8 +794,10 @@ def _install_or_update(
     args: argparse.Namespace,
 ) -> int:
     modified_files: tuple[str, ...] = ()
+    existing_directory: str | None = None
     if operation == "update":
         modified_files = installer.modified_files(plugin.plugin_id)
+        existing_directory = installer.list_installed()[plugin.plugin_id].directory
         if modified_files and not args.force:
             raise InstallError(
                 "Locally modified plugin files would be replaced: "
@@ -811,15 +816,14 @@ def _install_or_update(
         return _report_candidate_selection(candidates, args.asset)
 
     _print_compatibility(details, args.obs_version)
-    if operation == "update":
-        current = installer.list_installed()[plugin.plugin_id]
-        target = Path(current.plugin_root) / current.directory
-    else:
-        target = installer.plugin_root / installer.planned_directory(resolved_plugin)
     if args.dry_run:
         version = candidate.version or "unknown version"
         print(f"Would {operation} {resolved_plugin.title} {version} from {candidate.name}.")
-        print(f"  Target: {target}")
+        print(f"  Plugin root: {installer.plugin_root}")
+        print("  Module directory: determined from the downloaded archive.")
+        if existing_directory is not None:
+            print(f"  Current managed directory: {existing_directory}")
+            print("  Update validates the module name against the installed .so.")
         if modified_files and args.force:
             print(f"  --force would replace local edits: {', '.join(modified_files)}")
         return 0
@@ -847,6 +851,7 @@ def _install_or_update(
     _print_artifact_checksum(candidate, artifact.sha256, indent="  ")
     if modified_files and args.force:
         print(f"  Replaced local edits: {', '.join(modified_files)}")
+    _print_retained_backups(installer)
     return 0
 
 
@@ -867,8 +872,10 @@ def _install_from_repository(
     plugin = Plugin(plugin.plugin_id, plugin.title or tracked_plugin.title, canonical_url)
     force = bool(getattr(args, "force", False))
     modified_files: tuple[str, ...] = ()
+    existing_directory: str | None = None
     if operation == "update":
         modified_files = installer.modified_files(plugin.plugin_id)
+        existing_directory = installer.list_installed()[plugin.plugin_id].directory
         if modified_files and not force:
             raise InstallError(
                 "Locally modified plugin files would be replaced: "
@@ -888,16 +895,15 @@ def _install_from_repository(
     if candidate is None:
         return _report_candidate_selection(candidates, args.asset)
 
-    if operation == "update":
-        current = installer.list_installed()[plugin.plugin_id]
-        target = Path(current.plugin_root) / current.directory
-    else:
-        target = installer.plugin_root / installer.planned_directory(plugin)
     if args.dry_run:
         version = candidate.version or "unknown version"
         print(f"Would {operation} {plugin.title} {version} from {candidate.name}.")
         print(f"  Repository: {canonical_url}")
-        print(f"  Target: {target}")
+        print(f"  Plugin root: {installer.plugin_root}")
+        print("  Module directory: determined from the downloaded archive.")
+        if existing_directory is not None:
+            print(f"  Current managed directory: {existing_directory}")
+            print("  Update validates the module name against the installed .so.")
         if modified_files and force:
             print(f"  --force would replace local edits: {', '.join(modified_files)}")
         return 0
@@ -929,7 +935,13 @@ def _install_from_repository(
     _print_artifact_checksum(candidate, artifact.sha256, indent="  ")
     if modified_files and force:
         print(f"  Replaced local edits: {', '.join(modified_files)}")
+    _print_retained_backups(installer)
     return 0
+
+
+def _print_retained_backups(installer: PluginInstaller) -> None:
+    for path in installer.retained_backups:
+        print(f"Warning: modified plugin files were retained in backup: {path}", file=sys.stderr)
 
 
 def _print_uninstall_result(result: UninstallResult) -> None:

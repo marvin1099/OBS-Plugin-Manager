@@ -17,6 +17,27 @@ from obs_plugin_manager.models import Plugin
 SCHEMA_VERSION = 1
 
 
+def _fsync_directory(path: Path) -> None:
+    """Make an atomic replacement durable where directory fsync is supported."""
+    linux = platform.system() == "Linux"
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        if linux:
+            raise
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        if linux:
+            raise
+    finally:
+        os.close(descriptor)
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogSnapshot:
     """A cached plugin catalog and the time it was last refreshed."""
@@ -110,8 +131,11 @@ class CatalogStore:
             ) as temporary_file:
                 json.dump(document, temporary_file, indent=2, sort_keys=True)
                 temporary_file.write("\n")
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
                 temporary_path = Path(temporary_file.name)
             os.replace(temporary_path, self.path)
+            _fsync_directory(self.path.parent)
         except (OSError, TypeError, ValueError) as exc:
             raise CatalogStoreError(f"Could not save catalog cache {self.path}: {exc}") from exc
         finally:
@@ -140,8 +164,12 @@ class InstallManifestStore:
         self.path = Path(path).expanduser()
 
     def load(self) -> dict[str, Any] | None:
+        if self.path.is_symlink():
+            raise InstallManifestError(f"Install manifest cannot be a symlink: {self.path}.")
         if not self.path.exists():
             return None
+        if not self.path.is_file():
+            raise InstallManifestError(f"Install manifest is not a regular file: {self.path}.")
         try:
             with self.path.open(encoding="utf-8") as manifest_file:
                 document = json.load(manifest_file)
@@ -172,6 +200,10 @@ class InstallManifestStore:
         }
         temporary_path: Path | None = None
         try:
+            if self.path.is_symlink() or (self.path.exists() and not self.path.is_file()):
+                raise InstallManifestError(
+                    f"Refusing to overwrite an unsafe install manifest path: {self.path}."
+                )
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 mode="w",
@@ -183,8 +215,11 @@ class InstallManifestStore:
             ) as temporary_file:
                 json.dump(document, temporary_file, indent=2, sort_keys=True)
                 temporary_file.write("\n")
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
                 temporary_path = Path(temporary_file.name)
             os.replace(temporary_path, self.path)
+            _fsync_directory(self.path.parent)
         except (OSError, TypeError, ValueError) as exc:
             raise InstallManifestError(
                 f"Could not save install manifest {self.path}: {exc}"

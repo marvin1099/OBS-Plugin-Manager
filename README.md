@@ -25,13 +25,13 @@ uv run obs-plugin-manager install "Audio Plugin" --dry-run
 The dry run shows the proposed install without downloading files or changing your plugin
 directory. Review the plan before running `install` without `--dry-run`.
 
-The v0.1.0 pre-release also includes a standalone Python zipapp. Download the
-[`.pyz` file](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.1.0/obs_plugin_manager-0.1.0.pyz)
-and its [SHA-256 checksum](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.1.0/obs_plugin_manager-0.1.0.pyz.sha256).
+The v0.2.0 release includes a standalone Python zipapp. Download the
+[`.pyz` file](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.2.0/obs_plugin_manager-0.2.0.pyz)
+and its [SHA-256 checksum](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.2.0/obs_plugin_manager-0.2.0.pyz.sha256).
 Run it with Python 3.10 or newer:
 
 ```bash
-python3 obs_plugin_manager-0.1.0.pyz --help
+python3 obs_plugin_manager-0.2.0.pyz --help
 ```
 
 The archive includes the manager and its pure-Python RPM parser. Zstandard-compressed RPMs also
@@ -98,9 +98,13 @@ package in the user plugin directory.
 The current implementation installs to the Linux per-user OBS plugin directory
 (`~/.config/obs-studio/plugins`, or `$XDG_CONFIG_HOME/obs-studio/plugins`). It accepts supported
 ZIP, TAR/TAR.GZ/TAR.XZ, Debian, and RPM packages that contain a recognizable 64-bit Linux OBS plugin
-layout. Debian and RPM package scripts are never run. AppImages are not treated as OBS plugin
-packages. RPM architecture metadata is checked against the host, and symlinks, hard links, and
-special files are rejected rather than materialized.
+legacy layout. OBS 33.0.3 is confirmed to load this configured XDG tree as a legacy plugin layout;
+compatibility with OBS 34 and later has not been established. New `obs-modules/plugins` layouts are
+not accepted by this version, and Flatpak's sandbox-specific plugin paths are not detected or
+supported. Debian and RPM package scripts are never run. AppImages are not treated as OBS plugin
+packages. ELF headers in every supported package format are checked against the host architecture;
+RPM architecture metadata is additionally checked. Symlinks, hard links, and special files are
+rejected rather than materialized.
 Unsupported layouts fail without replacing an existing install.
 
 For a plugin not listed in the OBS resource catalog, install from a GitHub repository's latest
@@ -160,9 +164,13 @@ ownership marker; do not manually remove it if you want the manager to update or
 plugin.
 
 Updates detect locally modified managed files and refuse to overwrite them unless `--force` is
-passed. Uninstall preserves modified files and reports them; `uninstall --force` removes those edits
-too. Untracked files or symlinks added inside a managed plugin directory cause update and uninstall
-to stop rather than delete them. Existing untracked plugin directories are never overwritten.
+passed. Updates match the module name from the installed `.so`; older title-derived directories are
+migrated to that module name when the incoming binary is unchanged in name. Uninstall preserves
+modified files and reports them. `uninstall --force` removes the plugin from its active directory,
+but modified files that cannot be safely deleted remain in a backup directory whose path is reported.
+The same applies to modified files replaced by a forced update. Untracked files or symlinks added
+inside a managed plugin directory cause update and uninstall to stop rather than delete them.
+Existing untracked plugin directories are never overwritten.
 
 ## Download rules
 

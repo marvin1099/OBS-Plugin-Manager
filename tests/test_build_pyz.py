@@ -39,7 +39,7 @@ def test_pyz_build_is_reproducible_and_runs_without_site_packages(tmp_path: Path
         capture_output=True,
         text=True,
     )
-    assert result.stdout.strip() == "obs-plugin-manager 0.1.0"
+    assert result.stdout.strip() == "obs-plugin-manager 0.2.0"
 
     rpmfile_import = subprocess.run(
         [

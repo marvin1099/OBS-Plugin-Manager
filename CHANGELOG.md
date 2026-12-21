@@ -1,5 +1,18 @@
 # Release notes
 
+## v0.2.0
+
+This Linux-focused release hardens native per-user OBS plugin installation and recovery.
+
+- Validate archive layout, ELF class, byte order, and host architecture before installation.
+- Use OBS legacy plugin module paths derived from the actual `.so` name; reject unestablished
+  `obs-modules/plugins` layouts and do not detect Flatpak paths.
+- Make install, update, and uninstall recoverable across interruptions, with interprocess locking and
+  durable ownership records.
+- Preserve locally modified files during uninstall and report retained backups after forced changes.
+- Keep Linux support limited to native per-user plugin directories. OBS 33.0.3 is confirmed to load
+  the documented legacy layout; compatibility with OBS 34 and later has not been established.
+
 ## v0.1.0 (pre-release)
 
 This first pre-release introduces a command-line workflow for discovering OBS Studio plugins,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import platform
 import tarfile
 from email.message import Message
 from io import BytesIO
@@ -56,7 +57,22 @@ class FakeDownloadResponse(BytesIO):
         self.close()
 
 
-def _plugin_package(binary: bytes) -> bytes:
+def _plugin_library(payload: bytes) -> bytes:
+    machines = {"x86_64": 62, "amd64": 62, "aarch64": 183, "arm64": 183}
+    machine = machines.get(platform.machine().casefold())
+    if machine is None:
+        raise AssertionError(f"Test host architecture is not supported: {platform.machine()}")
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    header[16:18] = (3).to_bytes(2, "little")
+    header[18:20] = machine.to_bytes(2, "little")
+    header[20:24] = (1).to_bytes(4, "little")
+    header[52:54] = (64).to_bytes(2, "little")
+    return bytes(header) + payload
+
+
+def _plugin_package(payload: bytes) -> bytes:
+    binary = _plugin_library(payload)
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
         entry = tarfile.TarInfo("obs-plugins/64bit/example-plugin.so")
@@ -196,7 +212,10 @@ def test_install_dry_run_resolves_plan_without_downloading_or_creating_plugin_ro
 
     assert result == 0
     assert not plugin_root.exists()
-    assert "Would install Example Plugin" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "Would install Example Plugin" in output
+    assert f"Plugin root: {plugin_root}" in output
+    assert "Module directory: determined from the downloaded archive." in output
 
 
 def test_installed_command_reads_the_separate_manifest_and_global_options_parse(
@@ -261,8 +280,9 @@ def test_local_archive_install_update_and_uninstall_are_manager_tracked(
         )
         == 0
     )
-    installed_binary = plugin_root / "local-plugin/bin/64bit/example-plugin.so"
-    assert installed_binary.read_bytes() == b"version one"
+    installed_binary = plugin_root / "example-plugin/bin/64bit/example-plugin.so"
+    assert installed_binary.read_bytes() == _plugin_library(b"version one")
+    installed_binary.write_bytes(b"local edit")
 
     assert (
         main(
@@ -276,13 +296,18 @@ def test_local_archive_install_update_and_uninstall_are_manager_tracked(
                 "--version",
                 "2.0",
                 "--update",
+                "--force",
                 "--plugin-dir",
                 str(plugin_root),
             ]
         )
         == 0
     )
-    assert installed_binary.read_bytes() == b"version two"
+    warning = capsys.readouterr().err
+    assert "Warning: modified plugin files were retained in backup:" in warning
+    backup_path = Path(warning.split("backup: ", maxsplit=1)[1].strip())
+    assert (backup_path / "bin/64bit/example-plugin.so").read_bytes() == b"local edit"
+    assert installed_binary.read_bytes() == _plugin_library(b"version two")
 
     assert (
         main(
@@ -311,7 +336,7 @@ def test_local_archive_install_update_and_uninstall_are_manager_tracked(
         )
         == 0
     )
-    assert not (plugin_root / "local-plugin").exists()
+    assert not (plugin_root / "example-plugin").exists()
     assert InstallManifestStore(plugin_root / ".obs-plugin-manager.json").load() == {}
 
 
@@ -333,6 +358,41 @@ def test_local_archive_requires_a_local_plugin_id(tmp_path: Path, capsys) -> Non
 
     assert result == 1
     assert "must begin with 'local-'" in capsys.readouterr().err
+
+
+def test_forced_uninstall_reports_retained_backup_path(tmp_path: Path, capsys) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "plugins"
+    archive = tmp_path / "local-plugin.tar.gz"
+    archive.write_bytes(_plugin_package(b"original"))
+    installer = PluginInstaller(CatalogStore(config_path), plugin_root)
+    record = installer.install(
+        Plugin("local-local-plugin", "Local Plugin", ""),
+        archive,
+        version="1.0",
+    )
+    modified_binary = plugin_root / record.directory / "bin/64bit/example-plugin.so"
+    modified_binary.write_bytes(b"local edit")
+
+    result = main(
+        [
+            "--config",
+            str(config_path),
+            "uninstall",
+            "Local Plugin",
+            "--force",
+            "--plugin-dir",
+            str(plugin_root),
+        ]
+    )
+
+    assert result == 0
+    warning = capsys.readouterr().err
+    assert "Warning: modified plugin files were retained in backup:" in warning
+    backup_path = Path(warning.split("backup: ", maxsplit=1)[1].strip())
+    assert (backup_path / "bin/64bit/example-plugin.so").read_bytes() == b"local edit"
 
 
 def test_install_github_repository_tracks_source_and_updates_from_latest_release(
@@ -423,7 +483,7 @@ def test_install_github_repository_tracks_source_and_updates_from_latest_release
     assert manifest.load()[plugin_id]["version"] == "v2.0"
     assert (
         plugin_root / records[plugin_id]["directory"] / "bin/64bit/example-plugin.so"
-    ).read_bytes() == b"version two"
+    ).read_bytes() == _plugin_library(b"version two")
 
     assert (
         main(
@@ -461,7 +521,7 @@ def test_install_rejects_unsafe_github_repository_urls(tmp_path: Path, capsys) -
 def test_version_option_prints_package_version(capsys) -> None:
     with pytest.raises(SystemExit, match="0"):
         main(["--version"])
-    assert "obs-plugin-manager 0.1.0" in capsys.readouterr().out
+    assert "obs-plugin-manager 0.2.0" in capsys.readouterr().out
 
 
 def test_obs_version_comparison_is_advisory_and_accepts_dotted_versions(capsys) -> None:
@@ -580,7 +640,7 @@ def test_cli_installs_updates_and_uninstalls_by_plugin_name(
         == 0
     )
     installed_path = plugin_root / "example-plugin/bin/64bit/example-plugin.so"
-    assert installed_path.read_bytes() == b"version one"
+    assert installed_path.read_bytes() == _plugin_library(b"version one")
 
     assert (
         main(
@@ -596,7 +656,7 @@ def test_cli_installs_updates_and_uninstalls_by_plugin_name(
         )
         == 0
     )
-    assert installed_path.read_bytes() == b"version two"
+    assert installed_path.read_bytes() == _plugin_library(b"version two")
 
     assert (
         main(
@@ -673,5 +733,7 @@ def test_update_without_selector_updates_all_managed_plugins(
         == 0
     )
 
-    assert (plugin_root / "example-plugin/bin/64bit/example-plugin.so").read_bytes() == b"updated"
+    assert (
+        plugin_root / "example-plugin/bin/64bit/example-plugin.so"
+    ).read_bytes() == _plugin_library(b"updated")
     assert "Updated Example Plugin" in capsys.readouterr().out

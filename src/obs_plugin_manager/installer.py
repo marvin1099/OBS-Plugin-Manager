@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import bz2
+import ctypes
+import errno
 import gzip
 import hashlib
 import json
@@ -15,11 +17,13 @@ import stat
 import struct
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 from uuid import uuid4
@@ -28,8 +32,18 @@ from obs_plugin_manager.errors import InstallError
 from obs_plugin_manager.models import Plugin
 from obs_plugin_manager.storage import CatalogStore, InstallManifestStore
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - import/use on Windows and macOS remains supported
+    fcntl = None
+
 INSTALLED_PLUGINS_SETTING = "installed_plugins"
 INSTALL_MARKER = ".obs-plugin-manager-install.json"
+TRANSACTION_JOURNAL = ".obs-plugin-manager-transaction.json"
+_TRANSACTION_SCHEMA_VERSION = 1
+_STAGE_PREFIX = ".obs-plugin-manager-stage-"
+_BACKUP_PREFIX = ".obs-plugin-manager-backup-"
+_TRANSACTION_ID = re.compile(r"^[a-f0-9]{32}$")
 MAX_ARCHIVE_ENTRIES = 20_000
 MAX_ZIP_CENTRAL_DIRECTORY_BYTES = 64 * 1024 * 1024
 MAX_UNPACKED_BYTES = 1_000_000_000
@@ -40,18 +54,39 @@ _RPM_ARCH_ALIASES = {
     "x64": "x86_64",
     "arm64": "aarch64",
 }
+_LINUX_ELF_ARCHITECTURES = {
+    "x86_64": (2, 1, 62),
+    "aarch64": (2, 1, 183),
+}
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9._-]+$")
 _LOCAL_PLUGIN_ID = re.compile(r"^local-[a-z0-9]+(?:-[a-z0-9]+)*$")
 _REPOSITORY_PLUGIN_ID = re.compile(r"^repo-[a-z0-9]+(?:-[a-z0-9]+)*-[a-f0-9]{10}$")
+
+
+def _root_locked(method: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(method)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self._exclusive_root_lock():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
 
 
 def default_plugin_directory(system: str | None = None) -> Path:
     """Return OBS's per-user plugin directory for the host platform."""
     host = system or platform.system()
     if host == "Linux":
-        return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / (
-            "obs-studio/plugins"
-        )
+        config_home = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
+        return Path(config_home) / "obs-studio/plugins"
     if host == "Windows":
         appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming"))
         return appdata / "obs-studio/plugins"
@@ -144,19 +179,30 @@ class PluginInstaller:
         architecture: str | None = None,
     ) -> None:
         self.store = store
-        self.plugin_root = Path(plugin_root).expanduser()
+        self.plugin_root = Path(os.path.abspath(Path(plugin_root).expanduser()))
         self.manifest_store = InstallManifestStore(
             manifest_path or (self.plugin_root / ".obs-plugin-manager.json")
         )
         self.system = system or platform.system()
         self.architecture = architecture or platform.machine()
         self.clock = clock
+        self.transaction_journal = self.plugin_root / TRANSACTION_JOURNAL
+        self._thread_lock = threading.RLock()
+        self._lock_depth = 0
+        self._retained_backups: set[Path] = set()
         if self.system.casefold() != "linux":
             raise InstallError(
                 "Safe plugin installation currently supports Linux user plugin directories only."
             )
 
+    @property
+    def retained_backups(self) -> tuple[Path, ...]:
+        """Return verified backups retained because they contain modified files."""
+        return tuple(sorted(self._retained_backups, key=str))
+
+    @_root_locked
     def list_installed(self) -> dict[str, InstallRecord]:
+        self._recover_pending_transaction()
         raw = self.manifest_store.load()
         if raw is None:
             legacy = self.store.get_setting(INSTALLED_PLUGINS_SETTING, {})
@@ -186,6 +232,7 @@ class PluginInstaller:
             records[key] = InstallRecord.from_mapping(key, value)
         return records
 
+    @_root_locked
     def install(
         self,
         plugin: Plugin,
@@ -194,14 +241,20 @@ class PluginInstaller:
         source_url: str | None = None,
     ) -> InstallRecord:
         self._validate_plugin_id(plugin.plugin_id)
-        if plugin.plugin_id in self.list_installed():
+        records = self.list_installed()
+        if plugin.plugin_id in records:
             raise InstallError(f"{plugin.title} is already managed as installed.")
         self._prepare_root()
         package_hash = _sha256_file(archive)
-        directory = self.planned_directory(plugin)
-        destination = self.plugin_root / directory
 
         with self._prepared_plugin(archive) as staged:
+            directory = _staged_module_directory(staged)
+            self._validate_module_directory(directory)
+            destination = self.plugin_root / directory
+            if destination.exists() or destination.is_symlink():
+                raise InstallError(
+                    f"Refusing to overwrite an existing plugin directory: {destination}."
+                )
             record = self._record(
                 plugin,
                 directory,
@@ -212,36 +265,32 @@ class PluginInstaller:
                 source_url,
             )
             _write_marker(staged, record)
+            _fsync_tree(staged)
+            after = dict(records)
+            after[record.plugin_id] = record
+            transaction = self._make_transaction(
+                "install",
+                record.plugin_id,
+                old_record=None,
+                new_record=record,
+                before=records,
+                after=after,
+                stage=staged.name,
+                backup=None,
+            )
+            self._write_transaction(transaction)
+            transaction = self._read_transaction()
             try:
-                os.replace(staged, destination)
-            except OSError as exc:
-                raise InstallError(f"Could not place plugin in {destination}: {exc}") from exc
-            try:
-                self._save_record(record)
+                _rename_noreplace(staged, destination)
+                self._commit_manifest(transaction, after)
+                self._finish_transaction(transaction)
             except Exception as exc:
-                try:
-                    shutil.rmtree(destination)
-                except OSError as cleanup_error:
-                    raise InstallError(
-                        f"Could not save install metadata or clean up {destination}: "
-                        f"{cleanup_error}"
-                    ) from exc
-                raise
+                raise InstallError(
+                    f"Could not complete install of {plugin.title}; recovery is pending: {exc}"
+                ) from exc
         return record
 
-    def planned_directory(self, plugin: Plugin) -> str:
-        """Choose a safe destination name without creating or changing anything."""
-        directory = _safe_slug(plugin.title, plugin.plugin_id)
-        destination = self.plugin_root / directory
-        if destination.exists() or destination.is_symlink():
-            directory = f"{directory}-{plugin.plugin_id}"
-            destination = self.plugin_root / directory
-        if destination.exists() or destination.is_symlink():
-            raise InstallError(
-                f"Refusing to overwrite an existing plugin directory: {destination}."
-            )
-        return directory
-
+    @_root_locked
     def update(
         self,
         plugin: Plugin,
@@ -262,6 +311,7 @@ class PluginInstaller:
             package_hash == current.artifact_sha256
             and version == current.version
             and not modified_files
+            and _staged_module_directory(destination) == current.directory
         ):
             return current
         if modified_files and not force:
@@ -271,9 +321,25 @@ class PluginInstaller:
             )
 
         with self._prepared_plugin(archive) as staged:
+            module_directory = _staged_module_directory(staged)
+            installed_module_directory = _staged_module_directory(destination)
+            self._validate_module_directory(module_directory)
+            if module_directory != installed_module_directory:
+                raise InstallError(
+                    f"Plugin module name changed from {installed_module_directory!r} to "
+                    f"{module_directory!r}; refusing an update that would change the managed "
+                    "plugin directory."
+                )
+            new_destination = self.plugin_root / module_directory
+            if new_destination != destination and (
+                new_destination.exists() or new_destination.is_symlink()
+            ):
+                raise InstallError(
+                    f"Refusing to migrate plugin into an existing directory: {new_destination}."
+                )
             record = self._record(
                 plugin,
-                current.directory,
+                module_directory,
                 archive,
                 package_hash,
                 version,
@@ -281,37 +347,35 @@ class PluginInstaller:
                 source_url if source_url is not None else current.source_url,
             )
             _write_marker(staged, record)
-            backup = self._temporary_sibling(destination, "update-backup")
-            old_moved = False
-            new_moved = False
+            _fsync_tree(destination)
+            _fsync_tree(staged)
+            backup = self._transaction_path(_BACKUP_PREFIX)
+            after = dict(records)
+            after[record.plugin_id] = record
+            transaction = self._make_transaction(
+                "update",
+                record.plugin_id,
+                old_record=current,
+                new_record=record,
+                before=records,
+                after=after,
+                stage=staged.name,
+                backup=backup.name,
+            )
+            self._write_transaction(transaction)
+            transaction = self._read_transaction()
             try:
-                os.replace(destination, backup)
-                old_moved = True
-                os.replace(staged, destination)
-                new_moved = True
-                self._save_record(record)
+                _rename_noreplace(destination, backup)
+                _rename_noreplace(staged, new_destination)
+                self._commit_manifest(transaction, after)
+                self._finish_transaction(transaction)
             except Exception as exc:
-                try:
-                    if new_moved and destination.exists():
-                        shutil.rmtree(destination)
-                    if old_moved and backup.exists():
-                        os.replace(backup, destination)
-                except OSError as rollback_error:
-                    raise InstallError(
-                        f"Plugin update failed and rollback is incomplete; backup remains at "
-                        f"{backup}: {rollback_error}"
-                    ) from exc
-                if isinstance(exc, OSError):
-                    raise InstallError(f"Could not update {plugin.title}: {exc}") from exc
-                raise
-            try:
-                shutil.rmtree(backup)
-            except OSError as exc:
                 raise InstallError(
-                    f"Plugin updated, but old files remain in backup directory {backup}: {exc}"
+                    f"Could not complete update of {plugin.title}; recovery is pending: {exc}"
                 ) from exc
         return record
 
+    @_root_locked
     def uninstall(self, plugin_id: str, force: bool = False) -> UninstallResult:
         self._validate_plugin_id(plugin_id)
         records = self.list_installed()
@@ -319,44 +383,45 @@ class PluginInstaller:
         if record is None:
             raise InstallError(f"Plugin {plugin_id} is not managed as installed.")
         destination = self._owned_directory(record)
+        _fsync_tree(destination)
         preserved_files = (
             () if force else self._modified_files(destination, record, unknown_is_modified=True)
         )
-        backup = self._temporary_sibling(destination, "uninstall")
+        backup = self._transaction_path(_BACKUP_PREFIX)
+        preserved_hashes = {
+            relative: _sha256_file(destination / relative) for relative in preserved_files
+        }
+        preserve_stage: Path | None = None
+        if preserved_files:
+            preserve_stage = self._transaction_path(_STAGE_PREFIX)
+            self._prepare_preserved_files(destination, preserve_stage, preserved_hashes)
+        remaining = {key: value for key, value in records.items() if key != plugin_id}
+        transaction = self._make_transaction(
+            "uninstall",
+            plugin_id,
+            old_record=record,
+            new_record=None,
+            before=records,
+            after=remaining,
+            stage=preserve_stage.name if preserve_stage is not None else None,
+            backup=backup.name,
+            preserved_hashes=preserved_hashes,
+        )
+        self._write_transaction(transaction)
+        transaction = self._read_transaction()
         try:
-            os.replace(destination, backup)
-            if preserved_files:
-                shutil.copytree(backup, destination)
-                preserve = set(preserved_files)
-                for relative in record.owned_files:
-                    if relative not in preserve:
-                        (destination / relative).unlink(missing_ok=True)
-                (destination / INSTALL_MARKER).unlink(missing_ok=True)
-                _remove_empty_directories(destination, record.owned_directories)
-            remaining = {key: value for key, value in records.items() if key != plugin_id}
-            self.manifest_store.save({key: value.to_mapping() for key, value in remaining.items()})
+            _rename_noreplace(destination, backup)
+            if preserve_stage is not None:
+                _rename_noreplace(preserve_stage, destination)
+            self._commit_manifest(transaction, remaining)
+            self._finish_transaction(transaction)
         except Exception as exc:
-            try:
-                if destination.exists():
-                    shutil.rmtree(destination)
-                if backup.exists():
-                    os.replace(backup, destination)
-            except OSError as rollback_error:
-                raise InstallError(
-                    f"Uninstall failed and plugin files remain in backup directory {backup}: "
-                    f"{rollback_error}"
-                ) from exc
-            if isinstance(exc, OSError):
-                raise InstallError(f"Could not uninstall plugin {plugin_id}: {exc}") from exc
-            raise
-        try:
-            shutil.rmtree(backup)
-        except OSError as exc:
             raise InstallError(
-                f"Plugin was removed from the manifest, but backup files remain at {backup}: {exc}"
+                f"Could not complete uninstall of {plugin_id}; recovery is pending: {exc}"
             ) from exc
         return UninstallResult(record, preserved_files)
 
+    @_root_locked
     def modified_files(self, plugin_id: str) -> tuple[str, ...]:
         """List locally modified managed files without changing them."""
         record = self.list_installed().get(plugin_id)
@@ -405,29 +470,759 @@ class PluginInstaller:
             raise InstallError(f"Plugin path is not a directory: {self.plugin_root}.")
 
     @contextmanager
+    def _exclusive_root_lock(self) -> Iterator[None]:
+        """Serialize reads and writes for this plugin root across manager processes."""
+        with self._thread_lock:
+            if self._lock_depth:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+
+            lock_parent = self.plugin_root.parent.resolve()
+            lock_path = lock_parent / f".{self.plugin_root.name}.obs-plugin-manager.lock"
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                if fcntl is not None:
+                    flags = (
+                        os.O_CREAT
+                        | os.O_RDWR
+                        | getattr(os, "O_CLOEXEC", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                    descriptor = os.open(lock_path, flags, 0o600)
+                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                        os.close(descriptor)
+                        raise InstallError(f"Plugin lock is not a regular file: {lock_path}.")
+                    lock_file = os.fdopen(descriptor, "a+b")
+                else:
+                    lock_file = lock_path.open("a+b")
+            except OSError as exc:
+                raise InstallError(
+                    f"Could not lock plugin directory {self.plugin_root}: {exc}"
+                ) from exc
+            with lock_file:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise InstallError(
+                        f"Could not lock plugin directory {self.plugin_root}: {exc}"
+                    ) from exc
+                self._lock_depth = 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth = 0
+                    if fcntl is not None:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _make_transaction(
+        self,
+        operation: str,
+        plugin_id: str,
+        *,
+        old_record: InstallRecord | None,
+        new_record: InstallRecord | None,
+        before: Mapping[str, InstallRecord],
+        after: Mapping[str, InstallRecord],
+        stage: str | None,
+        backup: str | None,
+        preserved_hashes: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "schema_version": _TRANSACTION_SCHEMA_VERSION,
+            "transaction_id": uuid4().hex,
+            "operation": operation,
+            "plugin_id": plugin_id,
+            "stage": stage,
+            "backup": backup,
+            "before_manifest_sha256": self._records_digest(before),
+            "after_manifest_sha256": self._records_digest(after),
+            "old_record": old_record.to_mapping() if old_record is not None else None,
+            "new_record": new_record.to_mapping() if new_record is not None else None,
+            "preserved_file_hashes": dict(sorted((preserved_hashes or {}).items())),
+        }
+
+    @staticmethod
+    def _records_digest(records: Mapping[str, InstallRecord]) -> str:
+        serialized = {key: value.to_mapping() for key, value in sorted(records.items())}
+        document = json.dumps(serialized, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(document.encode("utf-8")).hexdigest()
+
+    def _load_records(self) -> dict[str, InstallRecord]:
+        return self._parse_records(self.manifest_store.load() or {})
+
+    def _commit_manifest(
+        self,
+        transaction: Mapping[str, Any],
+        records: Mapping[str, InstallRecord],
+    ) -> None:
+        current = self._load_records()
+        if self._records_digest(current) != transaction["before_manifest_sha256"]:
+            raise InstallError(
+                "Install manifest changed while a transaction was pending; "
+                "refusing to overwrite it."
+            )
+        self._save_records(records)
+
+    def _write_transaction(self, transaction: Mapping[str, Any]) -> None:
+        self._prepare_root()
+        if self.transaction_journal.exists() or self.transaction_journal.is_symlink():
+            raise InstallError(
+                f"Pending transaction journal already exists: {self.transaction_journal}."
+            )
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.plugin_root,
+                prefix=f".{TRANSACTION_JOURNAL}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                json.dump(transaction, temporary_file, indent=2, sort_keys=True)
+                temporary_file.write("\n")
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+                temporary_path = Path(temporary_file.name)
+            _rename_noreplace(temporary_path, self.transaction_journal)
+        except (OSError, TypeError, ValueError) as exc:
+            raise InstallError(f"Could not write transaction journal: {exc}") from exc
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+    def _read_transaction(self) -> dict[str, Any]:
+        path = self.transaction_journal
+        if path.is_symlink() or not path.is_file():
+            raise InstallError(f"Transaction journal is not a regular file: {path}.")
+        try:
+            value = json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique_json_object,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise InstallError(f"Could not read transaction journal {path}: {exc}") from exc
+        expected_keys = {
+            "schema_version",
+            "transaction_id",
+            "operation",
+            "plugin_id",
+            "stage",
+            "backup",
+            "before_manifest_sha256",
+            "after_manifest_sha256",
+            "old_record",
+            "new_record",
+            "preserved_file_hashes",
+        }
+        if not isinstance(value, dict) or set(value) != expected_keys:
+            raise InstallError(f"Malformed transaction journal {path}.")
+        if (
+            value.get("schema_version") != _TRANSACTION_SCHEMA_VERSION
+            or isinstance(value.get("schema_version"), bool)
+            or not isinstance(value.get("transaction_id"), str)
+            or not _TRANSACTION_ID.fullmatch(value["transaction_id"])
+            or not isinstance(value.get("operation"), str)
+            or value.get("operation") not in {"install", "update", "uninstall"}
+            or not isinstance(value.get("plugin_id"), str)
+            or not re.fullmatch(r"[a-z0-9-]+", value["plugin_id"])
+        ):
+            raise InstallError(f"Unsupported or malformed transaction journal {path}.")
+
+        before_digest = value.get("before_manifest_sha256")
+        after_digest = value.get("after_manifest_sha256")
+        if (
+            not isinstance(before_digest, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", before_digest)
+            or not isinstance(after_digest, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", after_digest)
+        ):
+            raise InstallError(f"Malformed manifest state in transaction journal {path}.")
+
+        operation = value["operation"]
+        plugin_id = value["plugin_id"]
+        try:
+            self._validate_plugin_id(plugin_id)
+        except InstallError as exc:
+            raise InstallError(f"Invalid plugin ID in transaction journal {path}.") from exc
+        old_record = self._journal_record(value["old_record"], plugin_id, "old_record")
+        new_record = self._journal_record(value["new_record"], plugin_id, "new_record")
+        if (
+            (operation == "install" and (old_record is not None or new_record is None))
+            or (operation == "update" and (old_record is None or new_record is None))
+            or (operation == "uninstall" and (old_record is None or new_record is not None))
+        ):
+            raise InstallError(f"Malformed records in transaction journal {path}.")
+        if (
+            operation != "update"
+            and old_record is not None
+            and new_record is not None
+            and old_record.directory != new_record.directory
+        ):
+            raise InstallError(
+                f"Transaction journal changes the managed directory for {plugin_id}."
+            )
+
+        stage = value.get("stage")
+        backup = value.get("backup")
+        if stage is not None and not self._valid_transaction_component(stage, _STAGE_PREFIX):
+            raise InstallError(f"Unsafe stage path in transaction journal {path}.")
+        if backup is not None and not self._valid_transaction_component(backup, _BACKUP_PREFIX):
+            raise InstallError(f"Unsafe backup path in transaction journal {path}.")
+        if (
+            (operation in {"install", "update"} and stage is None)
+            or (operation == "install" and backup is not None)
+            or (operation in {"update", "uninstall"} and backup is None)
+        ):
+            raise InstallError(f"Malformed transaction paths in journal {path}.")
+
+        preserved_hashes = value.get("preserved_file_hashes")
+        if not isinstance(preserved_hashes, dict):
+            raise InstallError(f"Malformed preserved-file state in transaction journal {path}.")
+        normalized_hashes: dict[str, str] = {}
+        for relative, digest in preserved_hashes.items():
+            if not isinstance(relative, str) or not isinstance(digest, str):
+                raise InstallError(f"Malformed preserved-file state in transaction journal {path}.")
+            _recorded_paths([relative], "preserved_file_hashes")
+            if not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise InstallError(f"Malformed preserved-file hash in transaction journal {path}.")
+            normalized_hashes[relative] = digest
+        if operation != "uninstall" and normalized_hashes:
+            raise InstallError(f"Unexpected preserved files in transaction journal {path}.")
+        if operation == "uninstall":
+            if set(normalized_hashes) - set(old_record.owned_files):
+                raise InstallError(f"Unexpected preserved paths in transaction journal {path}.")
+            if bool(normalized_hashes) != (stage is not None):
+                raise InstallError(f"Malformed preservation stage in transaction journal {path}.")
+
+        value["old_record_object"] = old_record
+        value["new_record_object"] = new_record
+        value["preserved_file_hashes"] = normalized_hashes
+        return value
+
+    def _journal_record(
+        self,
+        raw: Any,
+        plugin_id: str,
+        field: str,
+    ) -> InstallRecord | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            raise InstallError(f"Malformed {field} in transaction journal.")
+        record = InstallRecord.from_mapping(plugin_id, raw)
+        if (
+            record.plugin_root != str(self.plugin_root.resolve())
+            or not record.directory
+            or record.directory in {".", ".."}
+            or not _SAFE_COMPONENT.fullmatch(record.directory)
+        ):
+            raise InstallError(f"Unsafe {field} in transaction journal.")
+        self._validate_module_directory(record.directory)
+        return record
+
+    def _validate_module_directory(self, directory: str) -> None:
+        destination = Path(os.path.abspath(self.plugin_root / directory))
+        control_paths = {
+            Path(os.path.abspath(self.transaction_journal)),
+            Path(os.path.abspath(self.manifest_store.path)),
+        }
+        if destination in control_paths:
+            raise InstallError(
+                f"Plugin module name {directory!r} conflicts with an OBS Plugin Manager state file."
+            )
+
+    @staticmethod
+    def _valid_transaction_component(value: Any, prefix: str) -> bool:
+        return isinstance(value, str) and bool(
+            re.fullmatch(re.escape(prefix) + r"[a-f0-9]{32}", value)
+        )
+
+    def _recover_pending_transaction(self) -> None:
+        if self.plugin_root.is_symlink():
+            if self.transaction_journal.exists() or self.transaction_journal.is_symlink():
+                raise InstallError(f"Plugin directory cannot be a symlink: {self.plugin_root}.")
+            return
+        if self.transaction_journal.is_symlink():
+            raise InstallError(
+                f"Transaction journal cannot be a symlink: {self.transaction_journal}."
+            )
+        if not self.transaction_journal.exists():
+            if self.plugin_root.is_dir():
+                self._clean_stale_transaction_directories(self._managed_directories())
+            return
+
+        transaction = self._read_transaction()
+        current = self._load_records()
+        manifest_state = self._records_digest(current)
+        if manifest_state == transaction["before_manifest_sha256"]:
+            after = self._expected_after_records(transaction, current)
+            if self._records_digest(after) != transaction["after_manifest_sha256"]:
+                raise InstallError(
+                    "Transaction journal's after-manifest digest does not match its records; "
+                    "refusing recovery."
+                )
+            if transaction["operation"] == "install":
+                stage = self.plugin_root / transaction["stage"]
+                destination = self.plugin_root / transaction["new_record_object"].directory
+                if (destination.exists() or destination.is_symlink()) and (
+                    stage.exists() or stage.is_symlink()
+                ):
+                    self._abort_conflicted_install(transaction, stage, destination)
+                    return
+            self._roll_forward_transaction(transaction, current)
+            current = self._load_records()
+            if self._records_digest(current) != transaction["after_manifest_sha256"]:
+                raise InstallError(
+                    "Transaction recovery did not reach its expected manifest state."
+                )
+        elif manifest_state != transaction["after_manifest_sha256"]:
+            raise InstallError(
+                "Install manifest does not match either recorded transaction state; "
+                "refusing recovery."
+            )
+        self._finish_transaction(transaction)
+
+    def _expected_after_records(
+        self,
+        transaction: Mapping[str, Any],
+        current: Mapping[str, InstallRecord],
+    ) -> dict[str, InstallRecord]:
+        operation = transaction["operation"]
+        plugin_id = transaction["plugin_id"]
+        old_record = transaction["old_record_object"]
+        new_record = transaction["new_record_object"]
+        after = dict(current)
+        if operation == "install":
+            if plugin_id in current:
+                raise InstallError(
+                    "Install transaction conflicts with an existing manifest record."
+                )
+            after[plugin_id] = new_record
+        elif operation == "update":
+            if current.get(plugin_id) != old_record:
+                raise InstallError(
+                    "Update transaction does not match the previous manifest record."
+                )
+            after[plugin_id] = new_record
+        else:
+            if current.get(plugin_id) != old_record:
+                raise InstallError(
+                    "Uninstall transaction does not match the previous manifest record."
+                )
+            after.pop(plugin_id, None)
+        return after
+
+    def _abort_conflicted_install(
+        self,
+        transaction: Mapping[str, Any],
+        stage: Path,
+        destination: Path,
+    ) -> None:
+        record = transaction["new_record_object"]
+        if self._is_owned_tree(destination, record):
+            raise InstallError(
+                "Install transaction has both a published destination and a staged directory."
+            )
+        self._verify_owned_tree(stage, record)
+        if self._modified_files(stage, record):
+            raise InstallError(
+                f"Refusing to discard modified staged plugin data at {stage}; recovery is pending."
+            )
+        self.transaction_journal.unlink()
+        _fsync_directory_strict(self.plugin_root)
+        if not self._cleanup_owned_directory(stage, record, {}):
+            raise InstallError(
+                f"Install was aborted, but modified staged plugin data remains at {stage}."
+            )
+
+    def _roll_forward_transaction(
+        self,
+        transaction: Mapping[str, Any],
+        current: Mapping[str, InstallRecord],
+    ) -> None:
+        operation = transaction["operation"]
+        plugin_id = transaction["plugin_id"]
+        old_record = transaction["old_record_object"]
+        new_record = transaction["new_record_object"]
+        stage_name = transaction["stage"]
+        backup_name = transaction["backup"]
+        stage = self.plugin_root / stage_name if stage_name is not None else None
+        backup = self.plugin_root / backup_name if backup_name is not None else None
+        destination_record = new_record if operation != "uninstall" else old_record
+        destination = self.plugin_root / destination_record.directory
+
+        after = dict(current)
+        if operation == "install":
+            if plugin_id in current:
+                raise InstallError(
+                    "Install transaction conflicts with an existing manifest record."
+                )
+            if destination.exists() or destination.is_symlink():
+                if stage is None or stage.exists():
+                    raise InstallError("Install transaction has ambiguous stage/destination paths.")
+                self._verify_owned_tree(destination, new_record)
+            else:
+                if stage is None or not stage.exists():
+                    raise InstallError("Install transaction lost its staged plugin directory.")
+                self._verify_owned_tree(stage, new_record)
+                _rename_noreplace(stage, destination)
+            after[plugin_id] = new_record
+
+        elif operation == "update":
+            if current.get(plugin_id) != old_record:
+                raise InstallError(
+                    "Update transaction does not match the previous manifest record."
+                )
+            if stage is None or backup is None:
+                raise InstallError("Update transaction is missing a stage or backup path.")
+            old_destination = self.plugin_root / old_record.directory
+            if backup.exists() or backup.is_symlink():
+                self._verify_owned_tree(backup, old_record)
+                if destination.exists() or destination.is_symlink():
+                    if stage.exists() or not self._is_owned_tree(destination, new_record):
+                        raise InstallError("Update transaction has ambiguous destination paths.")
+                else:
+                    if not stage.exists():
+                        raise InstallError("Update transaction lost its staged plugin directory.")
+                    self._verify_owned_tree(stage, new_record)
+                    _rename_noreplace(stage, destination)
+            else:
+                if (
+                    old_destination.is_symlink()
+                    or not old_destination.is_dir()
+                    or not stage.exists()
+                ):
+                    raise InstallError("Update transaction has ambiguous original plugin paths.")
+                if destination != old_destination and (
+                    destination.exists() or destination.is_symlink()
+                ):
+                    raise InstallError("Update transaction destination is already occupied.")
+                self._verify_owned_tree(old_destination, old_record)
+                self._verify_owned_tree(stage, new_record)
+                _rename_noreplace(old_destination, backup)
+                _rename_noreplace(stage, destination)
+            after[plugin_id] = new_record
+
+        else:
+            if current.get(plugin_id) != old_record:
+                raise InstallError(
+                    "Uninstall transaction does not match the previous manifest record."
+                )
+            if backup is None:
+                raise InstallError("Uninstall transaction is missing its backup path.")
+            hashes = transaction["preserved_file_hashes"]
+            if backup.exists() or backup.is_symlink():
+                self._verify_owned_tree(backup, old_record)
+            else:
+                if destination.is_symlink() or not destination.is_dir():
+                    raise InstallError("Uninstall transaction lost its original plugin directory.")
+                self._verify_owned_tree(destination, old_record)
+                _rename_noreplace(destination, backup)
+            if hashes:
+                if stage is None:
+                    raise InstallError("Uninstall transaction is missing its preservation stage.")
+                if destination.exists() or destination.is_symlink():
+                    if stage.exists():
+                        raise InstallError("Uninstall transaction has duplicate preservation data.")
+                    self._validate_preserved_tree(destination, hashes)
+                else:
+                    if not stage.exists():
+                        raise InstallError("Uninstall transaction lost locally modified files.")
+                    self._validate_preserved_tree(stage, hashes)
+                    self._validate_backup_preserved_files(backup, hashes)
+                    _rename_noreplace(stage, destination)
+            elif (
+                destination.exists()
+                or destination.is_symlink()
+                or (stage is not None and stage.exists())
+            ):
+                raise InstallError("Uninstall transaction has unexpected destination data.")
+            after.pop(plugin_id, None)
+
+        self._commit_manifest(transaction, after)
+
+    def _is_owned_tree(self, directory: Path, record: InstallRecord) -> bool:
+        try:
+            self._verify_owned_tree(directory, record)
+        except InstallError:
+            return False
+        return True
+
+    def _finish_transaction(self, transaction: Mapping[str, Any]) -> None:
+        current = self._load_records()
+        if self._records_digest(current) != transaction["after_manifest_sha256"]:
+            raise InstallError("Refusing to finish a transaction with an unexpected manifest.")
+        operation = transaction["operation"]
+        plugin_id = transaction["plugin_id"]
+        new_record = transaction["new_record_object"]
+        old_record = transaction["old_record_object"]
+        stage_name = transaction["stage"]
+        backup_name = transaction["backup"]
+        stage = self.plugin_root / stage_name if stage_name is not None else None
+        backup = self.plugin_root / backup_name if backup_name is not None else None
+
+        if operation in {"install", "update"}:
+            if current.get(plugin_id) != new_record:
+                raise InstallError("Committed install record does not match the transaction.")
+            destination = self.plugin_root / new_record.directory
+            self._verify_owned_tree(destination, new_record)
+            if stage is not None and (stage.exists() or stage.is_symlink()):
+                raise InstallError("Committed transaction still has a stage directory.")
+        else:
+            if plugin_id in current:
+                raise InstallError("Committed uninstall still has a manifest record.")
+            if transaction["preserved_file_hashes"]:
+                if stage is None or stage.exists() or stage.is_symlink():
+                    raise InstallError("Committed uninstall has an unexpected preservation stage.")
+                self._validate_preserved_tree(
+                    self.plugin_root / old_record.directory,
+                    transaction["preserved_file_hashes"],
+                )
+            elif (self.plugin_root / old_record.directory).exists() or (
+                self.plugin_root / old_record.directory
+            ).is_symlink():
+                raise InstallError("Committed uninstall has an unexpected plugin directory.")
+
+        if backup is not None and (backup.exists() or backup.is_symlink()):
+            allow_modified = (
+                transaction["preserved_file_hashes"] if operation == "uninstall" else {}
+            )
+            if not self._cleanup_owned_directory(backup, old_record, allow_modified):
+                self._retained_backups.add(backup)
+        self.transaction_journal.unlink(missing_ok=True)
+        _fsync_directory_strict(self.plugin_root)
+
+    def _cleanup_owned_directory(
+        self,
+        directory: Path,
+        record: InstallRecord,
+        allow_modified: Mapping[str, str],
+    ) -> bool:
+        if directory.is_symlink() or not directory.is_dir():
+            raise InstallError(f"Refusing to clean an unsafe transaction directory: {directory}.")
+        marker = directory / INSTALL_MARKER
+        if marker.exists() or marker.is_symlink():
+            self._verify_owned_tree(directory, record)
+        else:
+            self._validate_cleanup_residual(directory, record)
+
+        changed = self._modified_files(directory, record, unknown_is_modified=True)
+        for relative in changed:
+            allowed_hash = allow_modified.get(relative)
+            path = directory / relative
+            if allowed_hash is None or _sha256_file(path) != allowed_hash:
+                return False
+
+        for relative in sorted(record.owned_files, reverse=True):
+            path = directory / relative
+            if not path.exists():
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise InstallError(f"Refusing to clean unexpected plugin data: {path}.")
+            current_hash = _sha256_file(path)
+            allowed_hash = allow_modified.get(relative)
+            expected_hash = dict(record.owned_file_hashes).get(relative)
+            if (
+                expected_hash is None or current_hash != expected_hash
+            ) and current_hash != allowed_hash:
+                return False
+            path.unlink()
+        _remove_empty_directories(directory, record.owned_directories)
+        if marker.exists():
+            if marker.is_symlink() or not marker.is_file():
+                raise InstallError(f"Refusing to clean an unsafe ownership marker: {marker}.")
+            marker.unlink()
+        directory.rmdir()
+        _fsync_directory_strict(self.plugin_root)
+        return True
+
+    def _validate_cleanup_residual(self, directory: Path, record: InstallRecord) -> None:
+        expected_files = set(record.owned_files)
+        expected_directories = set(record.owned_directories)
+        for child in directory.rglob("*"):
+            relative = child.relative_to(directory).as_posix()
+            if child.is_symlink():
+                raise InstallError(f"Untracked symlink in transaction cleanup: {relative}.")
+            if child.is_dir():
+                if relative not in expected_directories:
+                    raise InstallError(f"Untracked directory in transaction cleanup: {relative}.")
+            elif child.is_file():
+                if relative not in expected_files:
+                    raise InstallError(f"Untracked file in transaction cleanup: {relative}.")
+            else:
+                raise InstallError(f"Untracked special file in transaction cleanup: {relative}.")
+
+    def _prepare_preserved_files(
+        self,
+        source: Path,
+        stage: Path,
+        hashes: Mapping[str, str],
+    ) -> None:
+        stage.mkdir()
+        try:
+            for relative, expected_hash in sorted(hashes.items()):
+                source_file = source / relative
+                if source_file.is_symlink() or not source_file.is_file():
+                    raise InstallError(f"Locally modified file is missing or unsafe: {relative}.")
+                target = stage / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source_file, target)
+                if _sha256_file(target) != expected_hash:
+                    raise InstallError(f"Locally modified file changed while staging: {relative}.")
+            self._validate_preserved_tree(stage, hashes)
+            _fsync_tree(stage)
+        except BaseException:
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+            raise
+
+    def _validate_preserved_tree(self, directory: Path, hashes: Mapping[str, str]) -> None:
+        if directory.is_symlink() or not directory.is_dir():
+            raise InstallError(f"Preserved plugin data is missing or unsafe: {directory}.")
+        expected_files = set(hashes)
+        expected_directories = {
+            parent.as_posix()
+            for relative in expected_files
+            for parent in PurePosixPath(relative).parents
+            if parent.as_posix() != "."
+        }
+        found_files: set[str] = set()
+        for child in directory.rglob("*"):
+            relative = child.relative_to(directory).as_posix()
+            if child.is_symlink():
+                raise InstallError(f"Preserved plugin data contains a symlink: {relative}.")
+            if child.is_dir():
+                if relative not in expected_directories:
+                    raise InstallError(f"Unexpected preserved directory: {relative}.")
+            elif child.is_file():
+                if relative not in expected_files:
+                    raise InstallError(f"Unexpected preserved file: {relative}.")
+                if _sha256_file(child) != hashes[relative]:
+                    raise InstallError(
+                        f"Preserved plugin file changed during recovery: {relative}."
+                    )
+                found_files.add(relative)
+            else:
+                raise InstallError(f"Unexpected special file in preserved data: {relative}.")
+        if found_files != expected_files:
+            raise InstallError("Preserved plugin files are incomplete.")
+
+    def _validate_backup_preserved_files(
+        self,
+        backup: Path,
+        hashes: Mapping[str, str],
+    ) -> None:
+        for relative, expected_hash in hashes.items():
+            path = backup / relative
+            if path.is_symlink() or not path.is_file() or _sha256_file(path) != expected_hash:
+                raise InstallError(
+                    f"Locally modified plugin file changed before preservation: {relative}."
+                )
+
+    def _managed_directories(self) -> set[str]:
+        raw = self.manifest_store.load()
+        if raw is None:
+            raw = self.store.get_setting(INSTALLED_PLUGINS_SETTING, {})
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, Mapping):
+            raise InstallError("The installed plugin records must be a JSON object.")
+        return {record.directory for record in self._parse_records(raw).values()}
+
+    def _clean_stale_transaction_directories(self, managed_directories: set[str]) -> None:
+        try:
+            children = tuple(self.plugin_root.iterdir())
+        except OSError as exc:
+            raise InstallError(
+                f"Could not inspect plugin directory {self.plugin_root}: {exc}"
+            ) from exc
+        for directory in children:
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            if not (
+                self._valid_transaction_component(directory.name, _STAGE_PREFIX)
+                or self._valid_transaction_component(directory.name, _BACKUP_PREFIX)
+            ):
+                continue
+            if directory.name in managed_directories:
+                continue
+            marker = directory / INSTALL_MARKER
+            if marker.is_symlink():
+                continue
+            if not marker.exists():
+                if self._valid_transaction_component(directory.name, _STAGE_PREFIX):
+                    try:
+                        directory.rmdir()
+                        _fsync_directory_strict(self.plugin_root)
+                    except OSError:
+                        # rmdir is the atomic emptiness check; non-empty or inaccessible
+                        # markerless stages are not safe to remove.
+                        pass
+                continue
+            if not marker.is_file():
+                continue
+            try:
+                marker_data = json.loads(
+                    marker.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique_json_object,
+                )
+                raw_record = marker_data.get("record") if isinstance(marker_data, Mapping) else None
+                if not isinstance(raw_record, Mapping):
+                    continue
+                plugin_id = marker_data.get("plugin_id")
+                if not isinstance(plugin_id, str):
+                    continue
+                record = InstallRecord.from_mapping(plugin_id, raw_record)
+                if record.plugin_root != str(self.plugin_root.resolve()):
+                    continue
+                self._verify_owned_tree(directory, record)
+                if self._modified_files(directory, record):
+                    if self._valid_transaction_component(directory.name, _BACKUP_PREFIX):
+                        self._retained_backups.add(directory)
+                    continue
+                self._cleanup_owned_directory(directory, record, {})
+            except (InstallError, OSError, ValueError):
+                # Unknown or changed data is not stale data that we can safely remove.
+                continue
+
+    @contextmanager
     def _prepared_plugin(self, archive: Path) -> Iterator[Path]:
         self._prepare_root()
+        staged = self._transaction_path(_STAGE_PREFIX)
         try:
             with tempfile.TemporaryDirectory(
                 prefix=f".{self.plugin_root.name}.install-", dir=self.plugin_root.parent
             ) as temporary:
                 work = Path(temporary)
                 extracted = work / "archive"
-                staged = work / "plugin"
                 extracted.mkdir()
                 try:
                     _extract_package(Path(archive), extracted, self.architecture)
                     _reject_external_install_hooks(extracted)
-                    _build_plugin_layout(extracted, staged, self.system)
+                    _build_plugin_layout(extracted, staged, self.system, self.architecture)
                 except InstallError:
                     raise
                 except (OSError, tarfile.TarError, zipfile.BadZipFile, ValueError) as exc:
                     raise InstallError(
                         f"Could not prepare plugin archive {archive}: {exc}"
                     ) from exc
-                yield staged
+            yield staged
         except OSError as exc:
             raise InstallError(f"Could not create or clean the staging directory: {exc}") from exc
+        finally:
+            if staged.exists() and not self.transaction_journal.exists():
+                try:
+                    shutil.rmtree(staged)
+                except OSError as exc:
+                    raise InstallError(
+                        f"Could not clean staging directory {staged}: {exc}"
+                    ) from exc
 
     def _record(
         self,
@@ -467,9 +1262,13 @@ class PluginInstaller:
                 "beginning with 'local-', or stable GitHub repository IDs."
             )
 
+    @_root_locked
     def _save_record(self, record: InstallRecord) -> None:
         records = self.list_installed()
         records[record.plugin_id] = record
+        self._save_records(records)
+
+    def _save_records(self, records: Mapping[str, InstallRecord]) -> None:
         self.manifest_store.save({key: value.to_mapping() for key, value in records.items()})
 
     def _owned_directory(self, record: InstallRecord) -> Path:
@@ -488,17 +1287,29 @@ class PluginInstaller:
         destination = self.plugin_root / record.directory
         if destination.is_symlink() or not destination.is_dir():
             raise InstallError(f"Managed plugin directory is missing or unsafe: {destination}.")
-        marker = destination / INSTALL_MARKER
+        self._verify_owned_tree(destination, record)
+        return destination
+
+    def _verify_owned_tree(self, directory: Path, record: InstallRecord) -> None:
+        if directory.is_symlink() or not directory.is_dir():
+            raise InstallError(f"Managed plugin directory is missing or unsafe: {directory}.")
+        marker = directory / INSTALL_MARKER
         if marker.is_symlink() or not marker.is_file():
             raise InstallError(
-                f"Ownership marker is missing for {record.title}; refusing to remove it."
+                f"Ownership marker is missing for {record.title}; refusing to change it."
             )
         try:
-            marker_data = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise InstallError(f"Could not verify ownership of {destination}.") from exc
+            marker_data = json.loads(
+                marker.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique_json_object,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise InstallError(f"Could not verify ownership of {directory}.") from exc
         if (
             not isinstance(marker_data, Mapping)
+            or not isinstance(marker_data.get("schema_version"), int)
+            or isinstance(marker_data.get("schema_version"), bool)
+            or marker_data.get("schema_version") not in (1, 2)
             or marker_data.get("plugin_id") != record.plugin_id
             or marker_data.get("artifact_sha256") != record.artifact_sha256
             or marker_data.get("owned_files_sha256") != _ownership_digest(record.owned_files)
@@ -509,14 +1320,19 @@ class PluginInstaller:
                 and marker_data.get("owned_file_hashes_sha256")
                 != _ownership_hash_digest(record.owned_file_hashes)
             )
+            or (
+                marker_data.get("schema_version") == 2
+                and marker_data.get("record") != record.to_mapping()
+            )
+            or ("record" in marker_data and marker_data.get("record") != record.to_mapping())
         ):
             raise InstallError(
                 f"Ownership marker does not match {record.title}; refusing to change it."
             )
         expected_files = {*record.owned_files, INSTALL_MARKER}
         expected_directories = set(record.owned_directories)
-        for child in destination.rglob("*"):
-            relative = child.relative_to(destination).as_posix()
+        for child in directory.rglob("*"):
+            relative = child.relative_to(directory).as_posix()
             if child.is_symlink():
                 raise InstallError(
                     f"Untracked symlink found in {record.title}; refusing to change it: {relative}"
@@ -537,16 +1353,38 @@ class PluginInstaller:
                     f"Untracked special file found in {record.title}; refusing to change it: "
                     f"{relative}"
                 )
-        return destination
 
-    @staticmethod
-    def _temporary_sibling(path: Path, purpose: str) -> Path:
-        return path.parent.parent / f".{path.parent.name}.{path.name}.{purpose}-{uuid4().hex}"
+    def _transaction_path(self, prefix: str) -> Path:
+        return self.plugin_root / f"{prefix}{uuid4().hex}"
 
 
-def _safe_slug(title: str, plugin_id: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")[:64].strip("-")
-    return slug or f"obs-plugin-{plugin_id}"
+def _staged_module_directory(staged: Path) -> str:
+    """Derive OBS's plugin directory from its unversioned staged module filename."""
+    module_directory = staged / "bin" / "64bit"
+    if module_directory.is_symlink() or not module_directory.is_dir():
+        raise InstallError("Prepared plugin has no safe Linux module directory.")
+
+    names: set[str] = set()
+    for binary in module_directory.iterdir():
+        if binary.is_symlink():
+            if binary.name.casefold().endswith(".so"):
+                raise InstallError(f"Prepared plugin module is a symbolic link: {binary.name}.")
+            continue
+        if not binary.is_file() or not binary.name.endswith(".so"):
+            continue
+        name = binary.name[:-3]
+        if not name or name in {".", ".."} or not _SAFE_COMPONENT.fullmatch(name):
+            raise InstallError(f"Prepared plugin has an unsafe module filename: {binary.name}.")
+        names.add(name)
+
+    if not names:
+        raise InstallError("Prepared plugin has no unversioned Linux OBS module (.so).")
+    if len(names) != 1:
+        raise InstallError(
+            "Prepared plugin has multiple unversioned module names; refusing an ambiguous "
+            "plugin directory."
+        )
+    return next(iter(names))
 
 
 def _recorded_paths(value: Any, field: str) -> tuple[str, ...]:
@@ -637,12 +1475,13 @@ def _write_marker(directory: Path, record: InstallRecord) -> None:
         with marker.open("x", encoding="utf-8") as marker_file:
             json.dump(
                 {
-                    "schema_version": 1,
+                    "schema_version": 2,
                     "plugin_id": record.plugin_id,
                     "artifact_sha256": record.artifact_sha256,
                     "owned_files_sha256": _ownership_digest(record.owned_files),
                     "owned_directories_sha256": _ownership_digest(record.owned_directories),
                     "owned_file_hashes_sha256": _ownership_hash_digest(record.owned_file_hashes),
+                    "record": record.to_mapping(),
                 },
                 marker_file,
                 sort_keys=True,
@@ -650,6 +1489,65 @@ def _write_marker(directory: Path, record: InstallRecord) -> None:
             marker_file.write("\n")
     except OSError as exc:
         raise InstallError(f"Could not write plugin ownership marker: {exc}") from exc
+
+
+def _fsync_directory_strict(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _fsync_tree(root: Path) -> None:
+    """Flush staged/current plugin data and directory entries before a transaction rename."""
+    if root.is_symlink() or not root.is_dir():
+        raise InstallError(f"Cannot durably stage an unsafe plugin directory: {root}.")
+    directories = [root]
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise InstallError(f"Cannot durably stage a symbolic link: {path}.")
+        if path.is_dir():
+            directories.append(path)
+        elif path.is_file():
+            with path.open("rb") as file:
+                os.fsync(file.fileno())
+        else:
+            raise InstallError(f"Cannot durably stage a special file: {path}.")
+    for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+        _fsync_directory_strict(directory)
+
+
+def _rename_noreplace(source: Path, destination: Path) -> None:
+    """Atomically rename a directory without replacing a raced-in destination."""
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as exc:
+        raise InstallError("This Linux system cannot safely publish plugin directories.") from exc
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        -100,
+        os.fsencode(source),
+        -100,
+        os.fsencode(destination),
+        1,  # RENAME_NOREPLACE
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise FileExistsError(error, os.strerror(error), str(destination))
+        raise OSError(error, os.strerror(error), str(destination))
+    _fsync_directory_strict(source.parent)
+    if destination.parent != source.parent:
+        _fsync_directory_strict(destination.parent)
 
 
 def _archive_path(destination: Path, member_name: str, root: Path) -> Path:
@@ -1091,12 +1989,161 @@ def _is_linux_plugin_binary(path: Path) -> bool:
     return name.endswith(".so") or re.search(r"\.so\.\d", name) is not None
 
 
+def _validate_linux_plugin_binary(path: Path, host_architecture: str) -> None:
+    normalized_host = _normalize_rpm_architecture(host_architecture)
+    expected = _LINUX_ELF_ARCHITECTURES.get(normalized_host)
+    if expected is None:
+        supported = ", ".join(sorted(_LINUX_ELF_ARCHITECTURES))
+        raise InstallError(
+            f"Unsupported Linux host architecture {normalized_host!r}; "
+            f"supported architectures are {supported}."
+        )
+
+    try:
+        with path.open("rb") as binary:
+            header = binary.read(64)
+    except OSError as exc:
+        raise InstallError(f"Could not read plugin shared library {path}: {exc}") from exc
+
+    if not header.startswith(b"\x7fELF"):
+        raise InstallError(f"Plugin shared library {path.name!r} is not an ELF binary.")
+    if len(header) < 16 or header[4] not in {1, 2} or header[5] not in {1, 2}:
+        raise InstallError(f"Plugin shared library {path.name!r} has a malformed ELF header.")
+
+    elf_class, byte_order, machine = expected
+    header_size = {1: 52, 2: 64}[header[4]]
+    size_field_offset = {1: 40, 2: 52}[header[4]]
+    if (
+        len(header) < header_size
+        or header[6] != 1
+        or header[20:24] != (1).to_bytes(4, "little" if header[5] == 1 else "big")
+        or int.from_bytes(
+            header[size_field_offset : size_field_offset + 2],
+            "little" if header[5] == 1 else "big",
+        )
+        != header_size
+    ):
+        raise InstallError(f"Plugin shared library {path.name!r} has a malformed ELF header.")
+
+    byte_order_name = "little" if header[5] == 1 else "big"
+    elf_type = int.from_bytes(header[16:18], byte_order_name)
+    if elf_type != 3:
+        raise InstallError(
+            f"Plugin shared library {path.name!r} is not an ELF shared object (ET_DYN)."
+        )
+
+    actual_machine = int.from_bytes(header[18:20], "little" if header[5] == 1 else "big")
+    if (header[4], header[5], actual_machine) != (elf_class, byte_order, machine):
+        class_name = {1: "ELF32", 2: "ELF64"}[header[4]]
+        byte_order_name = {1: "little-endian", 2: "big-endian"}[header[5]]
+        raise InstallError(
+            f"Plugin shared library {path.name!r} does not match host architecture "
+            f"{normalized_host!r} (found {class_name}, {byte_order_name}, "
+            f"machine {actual_machine})."
+        )
+
+
+def _validate_linux_plugin_binaries(binaries: list[Path], host_architecture: str) -> None:
+    for binary in binaries:
+        _validate_linux_plugin_binary(binary, host_architecture)
+
+
 def _copy_tree(source: Path, destination: Path) -> None:
     if source.is_dir():
         shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=False)
 
 
-def _build_plugin_layout(extracted: Path, destination: Path, system: str) -> None:
+def _directories_named(parent: Path, name: str) -> list[Path]:
+    if not parent.is_dir():
+        return []
+    return [
+        child
+        for child in parent.iterdir()
+        if child.is_dir() and child.name.casefold() == name.casefold()
+    ]
+
+
+def _primary_linux_plugin_binary(binaries: list[Path], primary_directories: set[Path]) -> Path:
+    primary = [
+        binary
+        for binary in binaries
+        if binary.name.casefold().endswith(".so") and binary.parent in primary_directories
+    ]
+    if not primary:
+        raise InstallError(
+            "Archive contains only versioned Linux shared libraries; "
+            "an unversioned OBS plugin .so is required."
+        )
+    if len(primary) > 1:
+        raise InstallError("Archive contains multiple ambiguous Linux OBS plugin shared libraries.")
+    return primary[0]
+
+
+def _copy_legacy_plugin_data(
+    extracted: Path,
+    destination: Path,
+    primary_binary: Path,
+    binary_root: Path,
+    direct_data_root: Path | None = None,
+) -> None:
+    plugin_name = primary_binary.name[:-3]
+    plugin_names = {plugin_name}
+    if plugin_name.casefold().startswith("lib") and len(plugin_name) > 3:
+        plugin_names.add(plugin_name[3:])
+    binary_ancestors = [
+        parent
+        for parent in (binary_root, *binary_root.parents)
+        if parent == extracted or extracted in parent.parents
+    ]
+    data_roots = {parent / "data" for parent in binary_ancestors}
+    data_roots.update(
+        {
+            extracted / "usr/share/obs/obs-plugins",
+            extracted / "usr/share/obs-studio/obs-plugins",
+        }
+    )
+
+    recognized_data_roots: set[Path] = set()
+    matches: set[Path] = set()
+    for data_root in data_roots:
+        if data_root.name.casefold() == "data":
+            plugin_parents = [parent for parent in _directories_named(data_root, "obs-plugins")]
+        elif data_root.name.casefold() == "obs-plugins":
+            plugin_parents = [data_root] if data_root.is_dir() else []
+        else:
+            continue
+        recognized_data_roots.update(plugin_parents)
+        for plugin_parent in plugin_parents:
+            for candidate_name in plugin_names:
+                matches.update(_directories_named(plugin_parent, candidate_name))
+
+    sources = set(matches)
+    if (
+        direct_data_root is not None
+        and direct_data_root.is_dir()
+        and not _directories_named(direct_data_root, "obs-plugins")
+    ):
+        sources.add(direct_data_root)
+
+    if len(sources) > 1:
+        raise InstallError(
+            f"Archive contains multiple data directories matching Linux plugin {plugin_name!r}."
+        )
+    if not sources and recognized_data_roots:
+        raise InstallError(
+            f"Archive contains plugin data roots but no data directory matches Linux plugin "
+            f"{plugin_name!r}."
+        )
+    if sources:
+        _copy_tree(next(iter(sources)), destination / "data")
+
+
+def _build_plugin_layout(
+    extracted: Path,
+    destination: Path,
+    system: str,
+    host_architecture: str | None = None,
+) -> None:
     if system.casefold() != "linux":
         raise InstallError("Only Linux plugin archives can be installed by this version.")
     binaries = [
@@ -1105,16 +2152,20 @@ def _build_plugin_layout(extracted: Path, destination: Path, system: str) -> Non
     if not binaries:
         raise InstallError("Archive does not contain a Linux OBS plugin shared library (.so).")
 
+    for path in extracted.rglob("*"):
+        parts = [part.casefold() for part in path.relative_to(extracted).parts]
+        if any(
+            parts[index : index + 2] == ["obs-modules", "plugins"]
+            for index in range(len(parts) - 1)
+        ):
+            raise InstallError(
+                "The obs-modules/plugins layout is not supported by this Linux installer version."
+            )
+
     direct_bins: set[Path] = set()
     obs_bins: set[Path] = set()
-    module_roots: set[Path] = set()
     for binary in binaries:
         parts = binary.relative_to(extracted).parts
-        folded_parts = [part.casefold() for part in parts]
-        for index in range(len(folded_parts) - 1):
-            if folded_parts[index : index + 2] == ["obs-modules", "plugins"]:
-                module_roots.add(extracted.joinpath(*parts[: index + 2]))
-                break
         for index, part in enumerate(parts[:-2]):
             if part.casefold() == "bin" and parts[index + 1].casefold() in {
                 "64bit",
@@ -1132,62 +2183,58 @@ def _build_plugin_layout(extracted: Path, destination: Path, system: str) -> Non
             }:
                 obs_bins.add(binary.parent)
 
-    if sum(bool(layout) for layout in (direct_bins, obs_bins, module_roots)) > 1:
+    if sum(bool(layout) for layout in (direct_bins, obs_bins)) > 1:
         raise InstallError("Archive contains more than one Linux plugin layout.")
-    destination.mkdir(parents=True, exist_ok=True)
+
     if direct_bins:
         if len(direct_bins) != 1:
             raise InstallError("Archive contains multiple Linux plugin layouts.")
         bin_root = next(iter(direct_bins))
-        if not (bin_root / "64bit").exists() and not (bin_root / "x86_64").exists():
+        if not any((bin_root / name).is_dir() for name in ("64bit", "x86_64", "amd64")):
             raise InstallError("Archive does not contain a supported 64-bit Linux plugin layout.")
-        _copy_tree(bin_root, destination / "bin")
-        data_roots = [bin_root.parent / "data"]
+        selected_binaries = [
+            binary for binary in binaries if binary == bin_root or bin_root in binary.parents
+        ]
+        primary_directories = {
+            binary.parent
+            for binary in selected_binaries
+            if binary.parent.parent == bin_root
+            and binary.parent.name.casefold() in {"64bit", "x86_64", "amd64"}
+        }
+        primary_binary = _primary_linux_plugin_binary(selected_binaries, primary_directories)
+        _validate_linux_plugin_binaries(selected_binaries, host_architecture or platform.machine())
+        destination.mkdir(parents=True, exist_ok=True)
+        # OBS 33's legacy loader uses bin/64bit. Normalize package aliases such
+        # as bin/x86_64 and bin/amd64 instead of copying an undiscoverable path.
+        _copy_tree(primary_binary.parent, destination / "bin" / "64bit")
+        binary_root = bin_root
+        direct_data_root = bin_root.parent / "data"
     elif obs_bins:
         if len(obs_bins) != 1:
             raise InstallError("Archive contains multiple Linux plugin binary directories.")
         binary_dir = next(iter(obs_bins))
-        data_roots = [parent / "data" for parent in (binary_dir, *binary_dir.parents)]
+        selected_binaries = [
+            binary for binary in binaries if binary == binary_dir or binary_dir in binary.parents
+        ]
+        primary_binary = _primary_linux_plugin_binary(selected_binaries, {binary_dir})
+        _validate_linux_plugin_binaries(selected_binaries, host_architecture or platform.machine())
+        destination.mkdir(parents=True, exist_ok=True)
         _copy_tree(binary_dir, destination / "bin" / "64bit")
-    elif module_roots:
-        if len(module_roots) != 1:
-            raise InstallError("Archive contains multiple OBS module plugin directories.")
-        module_root = next(iter(module_roots))
-        module_binaries = [
-            binary for binary in binaries if binary == module_root or module_root in binary.parents
-        ]
-        for binary in module_binaries:
-            relative = binary.relative_to(module_root)
-            target = destination / "bin" / "64bit" / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(binary, target)
-        module_data_roots = [
-            extracted / "usr/share/obs/obs-modules/plugins",
-            extracted / "usr/share/obs-studio/obs-modules/plugins",
-        ]
-        module_data_root = next((path for path in module_data_roots if path.is_dir()), None)
-        if module_data_root is not None:
-            _copy_tree(module_data_root, destination / "data" / "obs-modules" / "plugins")
-        data_roots = []
+        binary_root = binary_dir
+        direct_data_root = None
     else:
         raise InstallError(
-            "Could not identify an OBS plugin layout; expected bin/64bit, obs-plugins, "
-            "or obs-modules/plugins."
+            "Could not identify a supported legacy OBS plugin layout; "
+            "expected bin/64bit or obs-plugins."
         )
 
-    data_roots.extend(
-        candidate
-        for candidate in (
-            extracted / "usr/share/obs/obs-plugins",
-            extracted / "usr/share/obs-studio/obs-plugins",
-        )
+    _copy_legacy_plugin_data(
+        extracted,
+        destination,
+        primary_binary,
+        binary_root,
+        direct_data_root,
     )
-    data_root = next((candidate for candidate in data_roots if candidate.is_dir()), None)
-    if data_root is not None:
-        if data_root.name == "obs-plugins":
-            _copy_tree(data_root, destination / "data" / "obs-plugins")
-        else:
-            _copy_tree(data_root, destination / "data")
     if not any(
         path.is_file() and _is_linux_plugin_binary(path)
         for path in (destination / "bin").rglob("*")
