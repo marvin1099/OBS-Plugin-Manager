@@ -19,11 +19,14 @@ from obs_plugin_manager.downloads import (
     DownloadCandidate,
     DownloadResolver,
     PluginDownloadService,
+    installable_candidates,
 )
 from obs_plugin_manager.errors import AmbiguousPluginError, InstallError, OBSPluginManagerError
+from obs_plugin_manager.flatpak import FlatpakExtensionDiscovery
 from obs_plugin_manager.installer import (
     PluginInstaller,
     UninstallResult,
+    default_linux_plugin_layout,
     default_plugin_directory,
 )
 from obs_plugin_manager.models import Plugin, PluginDetails
@@ -57,6 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="install manifest path (default: .obs-plugin-manager.json in the plugin directory)",
     )
     parser.add_argument(
+        "--plugin-layout",
+        choices=("auto", "current", "legacy"),
+        default="auto",
+        help="Linux OBS layout (default: detect the OBS root and preserve managed legacy roots)",
+    )
+    parser.add_argument(
         "--timeout",
         type=_positive_float,
         default=20.0,
@@ -66,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--obs-version",
         metavar="VERSION",
-        help="OBS version to compare with a plugin's stated minimum (advisory only)",
+        help="OBS version to compare with a plugin's stated version bounds (advisory only)",
     )
     commands = parser.add_subparsers(dest="command")
 
@@ -139,6 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="override the install manifest path",
     )
+    _add_plugin_layout_option(install_parser)
     install_parser.add_argument(
         "--refresh-rules",
         action="store_true",
@@ -192,6 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="override the install manifest path",
     )
+    _add_plugin_layout_option(install_archive_parser)
 
     update_parser = commands.add_parser(
         "update",
@@ -219,6 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="override the install manifest path",
     )
+    _add_plugin_layout_option(update_parser)
     update_parser.add_argument("--refresh", action="store_true", help="refresh the catalog first")
     update_parser.add_argument(
         "--refresh-rules",
@@ -258,6 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="override the install manifest path",
     )
+    _add_plugin_layout_option(installed_parser)
 
     uninstall_parser = commands.add_parser(
         "uninstall",
@@ -280,6 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="override the install manifest path",
     )
+    _add_plugin_layout_option(uninstall_parser)
     uninstall_parser.add_argument(
         "--force",
         action="store_true",
@@ -289,6 +303,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="show what would be removed without changing files",
+    )
+
+    flatpak_parser = commands.add_parser(
+        "flatpak-extensions",
+        help="discover OBS plugin extensions in configured Flatpak remotes",
+    )
+    flatpak_parser.add_argument(
+        "query",
+        nargs="?",
+        help="optional text to match against an OBS Flatpak extension ID",
+    )
+    flatpak_parser.add_argument(
+        "--remote",
+        default="flathub",
+        help="Flatpak remote to inspect (default: flathub)",
+    )
+    flatpak_parser.add_argument(
+        "--scope",
+        choices=("system", "user", "both"),
+        default="both",
+        help="Flatpak installation to inspect (default: both)",
     )
 
     rules_parser = commands.add_parser(
@@ -313,6 +348,15 @@ def _add_sort_options(parser: argparse.ArgumentParser) -> None:
         help="sort field (default: updated)",
     )
     parser.add_argument("--ascending", action="store_true", help="sort in ascending order")
+
+
+def _add_plugin_layout_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--plugin-layout",
+        choices=("auto", "current", "legacy"),
+        default=argparse.SUPPRESS,
+        help="Linux OBS plugin tree layout (default: detect the OBS root)",
+    )
 
 
 def _print_plugins(plugins: Sequence[Plugin]) -> None:
@@ -394,6 +438,29 @@ def main(
             elif args.source:
                 rules_repository.set_source(args.source)
             print(rules_repository.source)
+        elif args.command == "flatpak-extensions":
+            extensions = FlatpakExtensionDiscovery(timeout=args.timeout).discover(
+                args.query,
+                remote=args.remote,
+                scope=args.scope,
+            )
+            if not extensions:
+                print("No matching OBS plugin extensions were found in the selected remote.")
+                return 0
+            print(
+                "Available OBS Flatpak plugin extensions "
+                "(discovery only; Flatpak is not asked to install them):"
+            )
+            for extension in extensions:
+                print(
+                    f"{extension.extension_id}\t{extension.architecture}\t"
+                    f"{extension.branch}\t{extension.scope}"
+                )
+                print(f"  To install manually: {extension.install_command}")
+            print(
+                "Choose a ref matching the installed OBS Flatpak's architecture and branch; "
+                "native Linux plugin builds are not interchangeable."
+            )
         elif args.command == "download":
             selected_plugin = _select_catalog_plugin(args.plugin, service, args.refresh)
             if selected_plugin is None:
@@ -757,10 +824,15 @@ def _repository_plugin(repository_url: str, name: str | None = None) -> tuple[Pl
 
 
 def _make_installer(store: CatalogStore, args: argparse.Namespace) -> PluginInstaller:
+    plugin_root = args.plugin_dir or default_plugin_directory()
+    linux_layout = getattr(args, "plugin_layout", "auto")
+    if linux_layout == "auto":
+        linux_layout = default_linux_plugin_layout(plugin_root)
     return PluginInstaller(
         store,
-        args.plugin_dir or default_plugin_directory(),
+        plugin_root,
         manifest_path=args.state_file,
+        linux_layout=linux_layout,
     )
 
 
@@ -773,13 +845,15 @@ def _make_download_service(
     store: CatalogStore,
     forum: ForumGateway,
     timeout: float,
+    *,
+    installable_only: bool = False,
 ) -> tuple[DownloadRulesRepository, PluginDownloadService]:
     rules_repository = DownloadRulesRepository(store, timeout=timeout)
     download_service = PluginDownloadService(
         store,
         forum,
         rules_repository,
-        resolver=DownloadResolver(timeout=timeout),
+        resolver=DownloadResolver(timeout=timeout, installable_only=installable_only),
         downloader=ArtifactDownloader(timeout=timeout),
     )
     return rules_repository, download_service
@@ -804,13 +878,23 @@ def _install_or_update(
                 f"{', '.join(modified_files)}. Re-run with --force to replace them."
             )
 
-    rules_repository, download_service = _make_download_service(store, forum, args.timeout)
+    rules_repository, download_service = _make_download_service(
+        store,
+        forum,
+        args.timeout,
+        installable_only=True,
+    )
     resolved_plugin, details, candidates = download_service.resolve_with_details(
         plugin.plugin_id,
         force_refresh_rules=args.refresh_rules,
     )
     if rules_repository.warning:
         print(f"Warning: {rules_repository.warning}", file=sys.stderr)
+    all_candidates = candidates
+    candidates = installable_candidates(candidates)
+    if not candidates:
+        _report_no_installable_artifacts(all_candidates)
+        return 1
     candidate = _select_candidate(candidates, args.asset)
     if candidate is None:
         return _report_candidate_selection(candidates, args.asset)
@@ -882,7 +966,12 @@ def _install_from_repository(
                 f"{', '.join(modified_files)}. Re-run with --force to replace them."
             )
 
-    rules_repository, download_service = _make_download_service(store, forum, args.timeout)
+    rules_repository, download_service = _make_download_service(
+        store,
+        forum,
+        args.timeout,
+        installable_only=True,
+    )
     candidates = download_service.resolve_source(
         plugin,
         PluginDetails(source_url=canonical_url),
@@ -891,6 +980,11 @@ def _install_from_repository(
     if rules_repository.warning:
         print(f"Warning: {rules_repository.warning}", file=sys.stderr)
     _print_compatibility(PluginDetails(), getattr(args, "obs_version", None))
+    all_candidates = candidates
+    candidates = installable_candidates(candidates)
+    if not candidates:
+        _report_no_installable_artifacts(all_candidates)
+        return 1
     candidate = _select_candidate(candidates, args.asset)
     if candidate is None:
         return _report_candidate_selection(candidates, args.asset)
@@ -999,7 +1093,13 @@ def _print_compatibility(
     host_architecture: str | None = None,
 ) -> None:
     has_metadata = bool(
-        details.supported_platforms or details.bit_versions or details.minimum_obs_version
+        details.supported_platforms
+        or details.bit_versions
+        or details.minimum_obs_version
+        or details.maximum_obs_version
+        or details.architectures
+        or details.targets
+        or details.flatpak_extension_id
     )
     if not has_metadata:
         print(
@@ -1030,35 +1130,96 @@ def _print_compatibility(
                 f"but this machine reports {machine} ({host_width}-bit).",
                 file=sys.stderr,
             )
+    if details.architectures:
+        print(
+            "Plugin compatibility metadata: supported architectures "
+            + ", ".join(details.architectures)
+            + ".",
+            file=sys.stderr,
+        )
+    if details.targets:
+        print(
+            "Plugin installation targets: " + ", ".join(details.targets) + ".",
+            file=sys.stderr,
+        )
+    if details.flatpak_extension_id:
+        print(
+            "Flatpak extension: "
+            f"{details.flatpak_extension_id}//{details.flatpak_branch or 'stable'}.",
+            file=sys.stderr,
+        )
     minimum = details.minimum_obs_version
-    if not minimum:
+    maximum = details.maximum_obs_version
+    if not minimum and not maximum:
         return
     if not obs_version:
+        if minimum and maximum:
+            bounds = f"OBS {minimum} through {maximum}"
+        elif minimum:
+            bounds = f"OBS {minimum} or newer"
+        else:
+            bounds = f"OBS {maximum} or older"
         print(
-            f"Compatibility warning: the plugin lists OBS {minimum} as its minimum; "
+            f"Compatibility warning: the plugin lists {bounds}; "
             "set --obs-version to check your OBS installation.",
             file=sys.stderr,
         )
         return
-    comparison = _compare_versions(obs_version, minimum)
-    if comparison is None:
+    if minimum:
+        comparison = _compare_versions(obs_version, minimum)
+        if comparison is None:
+            print(
+                f"Compatibility warning: could not compare OBS version {obs_version!r} "
+                f"with the plugin's stated minimum {minimum!r}.",
+                file=sys.stderr,
+            )
+        elif comparison < 0:
+            print(
+                f"Compatibility warning: OBS {obs_version} is older than the plugin's "
+                f"stated minimum {minimum}.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Compatibility check: OBS {obs_version} meets the plugin's stated minimum "
+                f"of {minimum}.",
+                file=sys.stderr,
+            )
+    if maximum:
+        comparison = _compare_versions(obs_version, maximum)
+        if comparison is None:
+            print(
+                f"Compatibility warning: could not compare OBS version {obs_version!r} "
+                f"with the plugin's stated maximum {maximum!r}.",
+                file=sys.stderr,
+            )
+        elif comparison > 0:
+            print(
+                f"Compatibility warning: OBS {obs_version} is newer than the plugin's "
+                f"stated maximum {maximum}.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Compatibility check: OBS {obs_version} is within the plugin's stated "
+                f"maximum of {maximum}.",
+                file=sys.stderr,
+            )
+
+
+def _report_no_installable_artifacts(candidates: Sequence[DownloadCandidate]) -> None:
+    print(
+        "No artifact in a format OBS Plugin Manager can install was found. The manager will not "
+        "run native installers or mount disk images.",
+        file=sys.stderr,
+    )
+    if candidates:
         print(
-            f"Compatibility warning: could not compare OBS version {obs_version!r} "
-            f"with the plugin's stated minimum {minimum!r}.",
+            "Non-installable assets can still be saved with `download --asset`:",
             file=sys.stderr,
         )
-    elif comparison < 0:
-        print(
-            f"Compatibility warning: OBS {obs_version} is older than the plugin's "
-            f"stated minimum {minimum}.",
-            file=sys.stderr,
-        )
-    else:
-        print(
-            f"Compatibility check: OBS {obs_version} meets the plugin's stated minimum "
-            f"of {minimum}.",
-            file=sys.stderr,
-        )
+        for candidate in candidates:
+            print(f"  {candidate.name}", file=sys.stderr)
 
 
 def _print_artifact_checksum(

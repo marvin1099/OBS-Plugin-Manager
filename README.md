@@ -7,7 +7,8 @@ command line.
 
 Installing, updating, and uninstalling support native Linux, Windows, and macOS OBS plugin layouts.
 Windows and macOS layouts target the documented OBS 33.0.3 plugin paths. Portable Windows OBS roots
-are not auto-detected, and Linux support remains limited to the native per-user plugin directory.
+are not auto-detected. Flatpak extension discovery is read-only and separate from native plugin
+installation.
 
 The manager does not launch OBS or execute plugin binaries. PE and Mach-O checks only inspect binary
 headers for architecture; they do not prove OBS API compatibility, code-signing trust, or runtime
@@ -27,13 +28,13 @@ uv run obs-plugin-manager install "Audio Plugin" --dry-run
 The dry run shows the proposed install without downloading files or changing your plugin
 directory. Review the plan before running `install` without `--dry-run`.
 
-The v0.3.0 release includes a standalone Python zipapp. Download the
-[`.pyz` file](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.3.0/obs_plugin_manager-0.3.0.pyz)
-and its [SHA-256 checksum](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.3.0/obs_plugin_manager-0.3.0.pyz.sha256).
+The v0.4.0 release includes a standalone Python zipapp. Download the
+[`.pyz` file](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.4.0/obs_plugin_manager-0.4.0.pyz)
+and its [SHA-256 checksum](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.4.0/obs_plugin_manager-0.4.0.pyz.sha256).
 Run it with Python 3.10 or newer:
 
 ```bash
-python3 obs_plugin_manager-0.3.0.pyz --help
+python3 obs_plugin_manager-0.4.0.pyz --help
 ```
 
 The archive includes the manager and its pure-Python RPM parser. Zstandard-compressed RPMs also
@@ -100,11 +101,15 @@ package in the user plugin directory.
 The manager installs packages without running package scripts or plugin binaries. Symlinks, hard
 links, and special files in supported archives are rejected rather than materialized.
 
-- **Linux:** installs to `~/.config/obs-studio/plugins`, or
-  `$XDG_CONFIG_HOME/obs-studio/plugins`, using the native OBS legacy plugin layout. OBS 33.0.3 is
-  confirmed to load this configured tree; compatibility with OBS 34 and later is unestablished.
-  `obs-modules/plugins` and Flatpak-specific paths are not supported. ELF headers and RPM
-  architecture metadata are checked without executing the binary.
+- **Linux:** defaults to
+  `${XDG_DATA_HOME:-~/.local/share}/obs-studio/plugins/<plugin>/<plugin>.so`, the current
+  per-user layout in OBS 33.0.3 source. The older
+  `${XDG_CONFIG_HOME:-~/.config}/obs-studio/plugins` tree remains supported; if it contains the
+  manager's ownership manifest, the manager keeps using that legacy root so existing tracked
+  installs remain manageable. Set `OBS_PLUGINS_PATH` or `--plugin-dir` to choose another root and
+  `--plugin-layout current|legacy` to override the selected tree layout. ELF headers and RPM
+  architecture metadata are checked without executing the binary. Flatpak extensions are not
+  installed into this native plugin tree.
 - **Windows:** installs the OBS 33 layout
   `%PROGRAMDATA%\obs-studio\plugins\<name>\<name>.dll` with its `data` directory. Set
   `OBS_PLUGINS_PATH` to use another plugin root. The default is shared and may require write
@@ -121,8 +126,12 @@ under Rosetta or another emulation mode, run the manager with a Python interpret
 OBS process architecture; the manager does not inspect or launch OBS. A matching architecture does
 not guarantee plugin ABI compatibility, valid signatures, available dependencies, or successful
 loading.
-Unsupported layouts fail without replacing an existing install. Debian and RPM package scripts are
-never run, and AppImages are not treated as OBS plugin packages.
+Supported Linux archives may contain legacy `bin/64bit` or `obs-plugins` files, current
+`obs-modules/plugins` files, or a plugin-named directory. They are normalized to the chosen OBS
+layout. Unsupported or mixed layouts fail without replacing an existing install. Debian and RPM
+package scripts are never run, and AppImages are not treated as OBS plugin packages. `install`
+filters native installers and disk images (including `.exe`, `.msi`, `.pkg`, `.dmg`, `.AppImage`, and
+Flatpak packages) rather than executing or mounting them; `download` can still save those assets.
 
 For a plugin not listed in the OBS resource catalog, install from a GitHub repository's latest
 release:
@@ -170,9 +179,22 @@ imports are skipped. Pass an ID or name to update just one. `--dry-run` resolves
 install/update plan without downloading or changing files.
 
 The installer reports available platform and architecture metadata and warns when a declared bit
-width differs from the host. Use `--obs-version VERSION` to compare a plugin's stated minimum OBS
-version. These checks are advisory; missing metadata does not imply compatibility, and no check
-guarantees that third-party plugin code will work at runtime.
+width differs from the host. Rules can also declare CPU architectures, native/Flatpak targets, an
+OBS minimum and maximum version, or a Flatpak extension ID. Use `--obs-version VERSION` to compare
+against declared OBS version bounds. These checks are advisory; missing metadata does not imply
+compatibility, and no check guarantees that third-party plugin code will work at runtime.
+
+OBS plugins distributed as Flatpak runtime extensions are a separate install type. The manager can
+list OBS extension refs available in a configured remote, but never installs them:
+
+```bash
+uv run obs-plugin-manager flatpak-extensions
+uv run obs-plugin-manager flatpak-extensions Move --remote flathub --scope user
+```
+
+Discovery only runs `flatpak remote-ls` for the selected remote and system/user scope. Choose the
+listed ref matching the OBS Flatpak's architecture and branch, then install it manually with
+Flatpak. A native Linux `.so` is not assumed to be compatible with the Flatpak runtime.
 
 Install ownership is stored separately from the catalog in
 `<plugin directory>/.obs-plugin-manager.json` (override with `--state-file`). Older ownership
@@ -227,6 +249,12 @@ Plugin rules override host rules, which override defaults:
       "source_url": "https://github.com/example/obs-plugin",
       "asset_patterns": {
         "linux": ["*ubuntu-22.04*.deb"]
+      },
+      "compatibility": {
+        "minimum_obs_version": "30.0",
+        "maximum_obs_version": "33.0.3",
+        "architectures": ["x86_64", "aarch64"],
+        "targets": ["native"]
       }
     },
     "456": {
@@ -237,6 +265,13 @@ Plugin rules override host rules, which override defaults:
           "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       ]
+    },
+    "789": {
+      "compatibility": {
+        "targets": ["flatpak"],
+        "flatpak_extension_id": "com.obsproject.Studio.Plugin.Example",
+        "flatpak_branch": "stable"
+      }
     }
   }
 }

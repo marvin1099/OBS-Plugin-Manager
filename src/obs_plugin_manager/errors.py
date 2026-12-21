@@ -44,6 +44,10 @@ class DownloadResolutionError(DownloadError):
     """Raised when no suitable plugin artifact can be resolved."""
 
 
+class FlatpakError(DownloadError):
+    """Raised when Flatpak extension discovery cannot be completed."""
+
+
 class ArtifactDownloadError(DownloadError):
     """Raised when a resolved artifact cannot be safely downloaded."""
 

@@ -521,7 +521,7 @@ def test_install_rejects_unsafe_github_repository_urls(tmp_path: Path, capsys) -
 def test_version_option_prints_package_version(capsys) -> None:
     with pytest.raises(SystemExit, match="0"):
         main(["--version"])
-    assert "obs-plugin-manager 0.3.0" in capsys.readouterr().out
+    assert "obs-plugin-manager 0.4.0" in capsys.readouterr().out
 
 
 def test_obs_version_comparison_is_advisory_and_accepts_dotted_versions(capsys) -> None:
@@ -539,6 +539,58 @@ def test_compatibility_warning_checks_declared_bit_width(capsys) -> None:
     _print_compatibility(PluginDetails(bit_versions=("32-bit",)), None, "x86_64")
 
     assert "lists 32-bit" in capsys.readouterr().err
+
+
+def test_compatibility_output_includes_targets_extension_and_maximum(capsys) -> None:
+    _print_compatibility(
+        PluginDetails(
+            maximum_obs_version="31.0",
+            architectures=("aarch64",),
+            targets=("flatpak",),
+            flatpak_extension_id="com.obsproject.Studio.Plugin.Example",
+            flatpak_branch="test",
+        ),
+        "32.0",
+    )
+
+    output = capsys.readouterr().err
+    assert "supported architectures aarch64" in output
+    assert "targets: flatpak" in output
+    assert "Plugin.Example//test" in output
+    assert "OBS 32.0 is newer" in output
+
+
+def test_flatpak_extensions_cli_only_reports_manual_install_commands(monkeypatch, capsys) -> None:
+    import obs_plugin_manager.cli as cli
+    from obs_plugin_manager.flatpak import FlatpakExtension
+
+    calls: list[tuple[str | None, str, str]] = []
+
+    class FakeDiscovery:
+        def __init__(self, timeout: float):
+            assert timeout == 20.0
+
+        def discover(self, query=None, *, remote="flathub", scope="both"):
+            calls.append((query, remote, scope))
+            return [
+                FlatpakExtension(
+                    "com.obsproject.Studio.Plugin.Example",
+                    "x86_64",
+                    "stable",
+                    remote,
+                    "user",
+                )
+            ]
+
+    monkeypatch.setattr(cli, "FlatpakExtensionDiscovery", FakeDiscovery)
+
+    assert main(["flatpak-extensions", "example", "--remote", "flathub", "--scope", "user"]) == 0
+
+    output = capsys.readouterr().out
+    assert calls == [("example", "flathub", "user")]
+    assert "discovery only" in output
+    assert "flatpak install --user flathub runtime/" in output
+    assert "native Linux plugin builds are not interchangeable" in output
 
 
 def test_install_dry_run_reports_minimum_obs_version_without_blocking(
@@ -590,6 +642,50 @@ def test_install_dry_run_reports_minimum_obs_version_without_blocking(
     assert result == 0
     assert not plugin_root.exists()
     assert "OBS 29.1 is older" in capsys.readouterr().err
+
+
+def test_install_rejects_non_installable_native_installer_asset(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "obs-plugins"
+    plugin = Plugin("123", "Example Plugin", "https://obsproject.com/forum/resources/example.123/")
+    store = CatalogStore(config_path)
+    store.save(CatalogSnapshot({plugin.plugin_id: plugin}, updated_at=1))
+    rules_path = tmp_path / "rules.json"
+    rules_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugins": {
+                    "123": {
+                        "direct_download_urls": ["https://downloads.example/plugin-installer.exe"]
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.set_settings({"download_rules_url": str(rules_path)})
+
+    result = main(
+        [
+            "--config",
+            str(config_path),
+            "install",
+            "Example Plugin",
+            "--plugin-dir",
+            str(plugin_root),
+        ],
+        forum_client=FakeForumClient(),
+    )
+
+    assert result == 1
+    assert not plugin_root.exists()
+    error = capsys.readouterr().err
+    assert "will not run native installers" in error
+    assert "plugin-installer.exe" in error
 
 
 def test_cli_installs_updates_and_uninstalls_by_plugin_name(

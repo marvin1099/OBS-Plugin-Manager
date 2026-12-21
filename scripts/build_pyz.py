@@ -80,8 +80,10 @@ def _source_files(source_root: Path) -> dict[str, bytes]:
     files["PYZ-README.txt"] = (
         f"OBS Plugin Manager {_read_version(source_root)}\n\n"
         "Requires Python 3.10 or newer. Run: python3 obs_plugin_manager.pyz --help\n"
-        "Install, update, and uninstall support native Linux, Windows, and macOS OBS 33.0.3 "
-        "plugin layouts.\n"
+        "Install, update, and uninstall support native Linux, Windows, and macOS OBS plugin "
+        "layouts. Linux uses the current OBS per-user layout and preserves manager-tracked legacy "
+        "roots.\n"
+        "Flatpak plugin extension discovery is read-only and never installs extensions.\n"
         "Zstandard-compressed RPMs additionally require the zstandard package in the active "
         "Python environment.\n"
     ).encode()

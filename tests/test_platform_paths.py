@@ -1,24 +1,79 @@
 from pathlib import Path
 
-from obs_plugin_manager.installer import default_plugin_directory
+from obs_plugin_manager.installer import default_linux_plugin_layout, default_plugin_directory
 
 
-def test_default_linux_plugin_directory_uses_xdg_config_home(monkeypatch, tmp_path: Path) -> None:
-    config_home = tmp_path / "custom-config"
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+def test_default_linux_plugin_directory_uses_xdg_data_home(monkeypatch, tmp_path: Path) -> None:
+    data_home = tmp_path / "custom-data"
+    monkeypatch.delenv("OBS_PLUGINS_PATH", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
 
-    assert default_plugin_directory("Linux") == config_home / "obs-studio/plugins"
+    assert default_plugin_directory("Linux") == data_home / "obs-studio/plugins"
 
 
-def test_default_linux_plugin_directory_falls_back_when_xdg_config_home_is_empty(
+def test_default_linux_plugin_directory_falls_back_to_xdg_data_home_when_empty(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    monkeypatch.delenv("OBS_PLUGINS_PATH", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", "")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
-    assert default_plugin_directory("Linux") == tmp_path / ".config/obs-studio/plugins"
+    assert default_plugin_directory("Linux") == tmp_path / ".local/share/obs-studio/plugins"
+
+
+def test_default_linux_plugin_directory_respects_obs_plugins_path(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    plugin_path = tmp_path / "custom-obs-plugin-root"
+    monkeypatch.setenv("OBS_PLUGINS_PATH", str(plugin_path))
+
+    assert default_plugin_directory("Linux") == plugin_path
+
+
+def test_default_linux_plugin_directory_keeps_existing_manager_legacy_root(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    data_home = tmp_path / "data"
+    config_home = tmp_path / "config"
+    legacy_root = config_home / "obs-studio/plugins"
+    legacy_root.mkdir(parents=True)
+    (legacy_root / ".obs-plugin-manager.json").write_text("{}", encoding="utf-8")
+    current_root = data_home / "obs-studio/plugins"
+    current_root.mkdir(parents=True)
+    (current_root / ".obs-plugin-manager.json").write_text("{}", encoding="utf-8")
+    monkeypatch.delenv("OBS_PLUGINS_PATH", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+
+    assert default_plugin_directory("Linux") == legacy_root
+
+
+def test_default_linux_plugin_layout_uses_current_for_standard_data_root(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    data_home = tmp_path / "data"
+    monkeypatch.delenv("OBS_PLUGINS_PATH", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+
+    assert default_linux_plugin_layout(data_home / "obs-studio/plugins", "Linux") == "current"
+
+
+def test_default_linux_plugin_layout_preserves_custom_root_as_current(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    plugin_root = tmp_path / "custom-obs-plugin-root"
+    monkeypatch.setenv("OBS_PLUGINS_PATH", str(plugin_root))
+
+    assert default_linux_plugin_layout(plugin_root, "Linux") == "current"
+    assert default_linux_plugin_layout(tmp_path / "explicit-root", "Linux") == "legacy"
 
 
 def test_default_windows_plugin_directory_uses_programdata(monkeypatch, tmp_path: Path) -> None:
