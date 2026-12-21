@@ -3,6 +3,7 @@ import gzip
 import io
 import lzma
 import stat
+import struct
 import tarfile
 import zipfile
 from pathlib import Path
@@ -388,6 +389,93 @@ def test_install_rejects_zip_path_traversal_without_writing_outside_staging(
 
     assert not (tmp_path / "outside.so").exists()
     assert list(plugin_root.iterdir()) == []
+
+
+def test_zip_entry_limit_is_checked_before_zipfile_is_opened(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from obs_plugin_manager.installer import MAX_ARCHIVE_ENTRIES, _extract_zip
+
+    package = tmp_path / "too-many-entries.zip"
+    package.write_bytes(
+        struct.pack(
+            "<4s4H2LH",
+            b"PK\x05\x06",
+            0,
+            0,
+            MAX_ARCHIVE_ENTRIES + 1,
+            MAX_ARCHIVE_ENTRIES + 1,
+            0,
+            0,
+            0,
+        )
+    )
+    monkeypatch.setattr(
+        zipfile,
+        "ZipFile",
+        lambda *args, **kwargs: pytest.fail("ZipFile should not load over-limit metadata"),
+    )
+
+    with pytest.raises(InstallError, match="too many entries"):
+        _extract_zip(package, tmp_path / "extracted")
+
+
+def test_zip_entry_limit_counts_central_directory_records_not_only_eocd_claim(
+    tmp_path: Path,
+) -> None:
+    from obs_plugin_manager.installer import MAX_ARCHIVE_ENTRIES, _extract_zip
+
+    package = tmp_path / "misreported-entry-count.zip"
+    central_entry = bytearray(46)
+    central_entry[:4] = b"PK\x01\x02"
+    central_directory = bytes(central_entry) * (MAX_ARCHIVE_ENTRIES + 1)
+    end_record = struct.pack(
+        "<4s4H2LH",
+        b"PK\x05\x06",
+        0,
+        0,
+        0,
+        0,
+        len(central_directory),
+        0,
+        0,
+    )
+    package.write_bytes(central_directory + end_record)
+
+    with pytest.raises(InstallError, match="too many entries"):
+        _extract_zip(package, tmp_path / "extracted")
+
+
+def test_tar_entry_limit_is_checked_while_iterating_members(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import MAX_ARCHIVE_ENTRIES, _extract_tar
+
+    class DirectoryEntry:
+        name = "one-directory"
+        mode = 0o755
+        size = 0
+
+        @staticmethod
+        def isdir() -> bool:
+            return True
+
+        @staticmethod
+        def isfile() -> bool:
+            return False
+
+    class OverLimitTar:
+        @staticmethod
+        def getmembers() -> None:
+            pytest.fail("getmembers() would materialize the full archive metadata")
+
+        @staticmethod
+        def __iter__():
+            member = DirectoryEntry()
+            for _ in range(MAX_ARCHIVE_ENTRIES + 1):
+                yield member
+
+    with pytest.raises(InstallError, match="too many entries"):
+        _extract_tar(OverLimitTar(), tmp_path / "extracted")  # type: ignore[arg-type]
 
 
 def test_uninstall_refuses_to_remove_a_modified_ownership_marker(tmp_path: Path) -> None:

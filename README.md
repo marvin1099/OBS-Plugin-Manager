@@ -25,6 +25,17 @@ uv run obs-plugin-manager install "Audio Plugin" --dry-run
 The dry run shows the proposed install without downloading files or changing your plugin
 directory. Review the plan before running `install` without `--dry-run`.
 
+The v0.1.0 pre-release also includes a standalone Python zipapp. Download the
+[`.pyz` file from Codeberg](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.1.0/obs_plugin_manager-0.1.0.pyz)
+and run it with Python 3.10 or newer:
+
+```bash
+python3 obs_plugin_manager-0.1.0.pyz --help
+```
+
+The archive includes the manager and its pure-Python RPM parser. Zstandard-compressed RPMs also
+require the `zstandard` package in the active Python environment.
+
 ## Development
 
 Run the test and style checks with:
@@ -34,6 +45,9 @@ uv run pytest
 uv run ruff check .
 uv run ruff format --check .
 ```
+
+Build the standalone zipapp and its SHA-256 sidecar with `uv run python scripts/build_pyz.py`. The
+build is deterministic and is also checked in CI.
 
 GitHub Actions runs these checks and builds the package on pushes to the mirrored `main` branch.
 Codeberg remains the canonical repository, so mirror CI reports after synchronization rather than
@@ -209,9 +223,11 @@ SHA-256 value; omit the `sha256` field when no checksum is available.
 
 ## Planned work
 
-1. Add Windows and macOS installation layouts with platform-specific fixtures.
-2. Add other repository providers when there is a concrete release-source use case.
-3. Improve crash recovery and expand compatibility data beyond forum metadata.
+1. Recover cleanly from interrupted install, update, and uninstall transactions, with fault-injection
+   tests for each filesystem/manifest transition.
+2. Automate tagged release builds and checksum publication while keeping Codeberg canonical.
+3. Add Windows and macOS installation layouts with platform-specific fixtures and safety checks.
+4. Add other repository providers when there is a concrete release-source use case.
 
 Plugin packages are third-party code. Installation only places package files; it does not execute
 or verify their behavior.

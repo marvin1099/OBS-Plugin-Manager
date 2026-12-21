@@ -12,6 +12,7 @@ import platform
 import re
 import shutil
 import stat
+import struct
 import tarfile
 import tempfile
 import time
@@ -30,6 +31,7 @@ from obs_plugin_manager.storage import CatalogStore, InstallManifestStore
 INSTALLED_PLUGINS_SETTING = "installed_plugins"
 INSTALL_MARKER = ".obs-plugin-manager-install.json"
 MAX_ARCHIVE_ENTRIES = 20_000
+MAX_ZIP_CENTRAL_DIRECTORY_BYTES = 64 * 1024 * 1024
 MAX_UNPACKED_BYTES = 1_000_000_000
 MAX_COMPRESSED_BYTES = 2_000_000_000
 MAX_RPM_FILENAME_BYTES = 65_536
@@ -685,12 +687,11 @@ def _copy_limited(source: BinaryIO, target: Path, budget: list[int], declared_si
 
 
 def _extract_tar(archive: tarfile.TarFile, destination: Path) -> None:
-    members = archive.getmembers()
-    if len(members) > MAX_ARCHIVE_ENTRIES:
-        raise InstallError("Plugin archive contains too many entries.")
     budget = [0]
     seen_files: set[str] = set()
-    for member in members:
+    for entry_count, member in enumerate(archive, start=1):
+        if entry_count > MAX_ARCHIVE_ENTRIES:
+            raise InstallError("Plugin archive contains too many entries.")
         target = _archive_path(destination, member.name, destination)
         if member.isdir():
             target.mkdir(parents=True, exist_ok=True)
@@ -712,7 +713,54 @@ def _extract_tar(archive: tarfile.TarFile, destination: Path) -> None:
         target.chmod(0o755 if member.mode & 0o111 else 0o644)
 
 
+def _validate_zip_directory(path: Path) -> None:
+    """Bound ZIP central-directory parsing before ZipFile materializes ZipInfo objects.
+
+    The stdlib exposes no public central-directory preflight API. Its end-record reader handles
+    comments and ZIP64 offsets without materializing per-entry objects; then this function scans
+    only fixed-size headers and seeks over variable fields.
+    """
+    try:
+        with path.open("rb") as package:
+            end_record = zipfile._EndRecData(package)
+            if end_record is None:
+                return
+
+            declared_entries = end_record[zipfile._ECD_ENTRIES_TOTAL]
+            directory_size = end_record[zipfile._ECD_SIZE]
+            directory_end = end_record[zipfile._ECD_LOCATION]
+            if declared_entries > MAX_ARCHIVE_ENTRIES:
+                raise InstallError("Plugin archive contains too many entries.")
+            if directory_size > MAX_ZIP_CENTRAL_DIRECTORY_BYTES:
+                raise InstallError("Plugin archive metadata exceeds the central-directory limit.")
+            directory_start = directory_end - directory_size
+            if directory_size < 0 or directory_start < 0:
+                raise InstallError("Plugin archive contains an invalid ZIP central directory.")
+
+            package.seek(directory_start)
+            consumed = 0
+            actual_entries = 0
+            while consumed < directory_size:
+                header = package.read(46)
+                if len(header) != 46 or header[:4] != b"PK\x01\x02":
+                    raise InstallError("Plugin archive contains an invalid ZIP central directory.")
+                filename_size, extra_size, comment_size = struct.unpack_from("<HHH", header, 28)
+                entry_size = 46 + filename_size + extra_size + comment_size
+                if consumed + entry_size > directory_size:
+                    raise InstallError("Plugin archive contains a truncated ZIP central directory.")
+                package.seek(filename_size + extra_size + comment_size, os.SEEK_CUR)
+                consumed += entry_size
+                actual_entries += 1
+                if actual_entries > MAX_ARCHIVE_ENTRIES:
+                    raise InstallError("Plugin archive contains too many entries.")
+    except InstallError:
+        raise
+    except (OSError, zipfile.BadZipFile, IndexError, struct.error) as exc:
+        raise InstallError(f"Invalid ZIP plugin archive: {exc}") from exc
+
+
 def _extract_zip(path: Path, destination: Path) -> None:
+    _validate_zip_directory(path)
     try:
         archive = zipfile.ZipFile(path)
     except (OSError, zipfile.BadZipFile) as exc:
