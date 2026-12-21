@@ -521,7 +521,7 @@ def test_install_rejects_unsafe_github_repository_urls(tmp_path: Path, capsys) -
 def test_version_option_prints_package_version(capsys) -> None:
     with pytest.raises(SystemExit, match="0"):
         main(["--version"])
-    assert "obs-plugin-manager 0.2.0" in capsys.readouterr().out
+    assert "obs-plugin-manager 0.3.0" in capsys.readouterr().out
 
 
 def test_obs_version_comparison_is_advisory_and_accepts_dotted_versions(capsys) -> None:

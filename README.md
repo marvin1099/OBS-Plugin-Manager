@@ -5,11 +5,13 @@ command line.
 
 ## Platform support
 
-Cross-platform plugin management is the goal. Plugin discovery and release downloads are
-platform-aware, but installing, updating, and uninstalling currently support Linux per-user OBS
-plugin directories only. Windows and macOS installation support are planned.
+Installing, updating, and uninstalling support native Linux, Windows, and macOS OBS plugin layouts.
+Windows and macOS layouts target the documented OBS 33.0.3 plugin paths. Portable Windows OBS roots
+are not auto-detected, and Linux support remains limited to the native per-user plugin directory.
 
-The manager does not launch OBS or execute plugin binaries.
+The manager does not launch OBS or execute plugin binaries. PE and Mach-O checks only inspect binary
+headers for architecture; they do not prove OBS API compatibility, code-signing trust, or runtime
+behavior.
 
 ## Quick start
 
@@ -25,13 +27,13 @@ uv run obs-plugin-manager install "Audio Plugin" --dry-run
 The dry run shows the proposed install without downloading files or changing your plugin
 directory. Review the plan before running `install` without `--dry-run`.
 
-The v0.2.0 release includes a standalone Python zipapp. Download the
-[`.pyz` file](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.2.0/obs_plugin_manager-0.2.0.pyz)
-and its [SHA-256 checksum](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.2.0/obs_plugin_manager-0.2.0.pyz.sha256).
+The v0.3.0 release includes a standalone Python zipapp. Download the
+[`.pyz` file](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.3.0/obs_plugin_manager-0.3.0.pyz)
+and its [SHA-256 checksum](https://codeberg.org/marvin1099/OBS-Plugin-Manager/releases/download/v0.3.0/obs_plugin_manager-0.3.0.pyz.sha256).
 Run it with Python 3.10 or newer:
 
 ```bash
-python3 obs_plugin_manager-0.2.0.pyz --help
+python3 obs_plugin_manager-0.3.0.pyz --help
 ```
 
 The archive includes the manager and its pure-Python RPM parser. Zstandard-compressed RPMs also
@@ -95,17 +97,32 @@ package in the user plugin directory.
 
 ## Installing, updating, and uninstalling
 
-The current implementation installs to the Linux per-user OBS plugin directory
-(`~/.config/obs-studio/plugins`, or `$XDG_CONFIG_HOME/obs-studio/plugins`). It accepts supported
-ZIP, TAR/TAR.GZ/TAR.XZ, Debian, and RPM packages that contain a recognizable 64-bit Linux OBS plugin
-legacy layout. OBS 33.0.3 is confirmed to load this configured XDG tree as a legacy plugin layout;
-compatibility with OBS 34 and later has not been established. New `obs-modules/plugins` layouts are
-not accepted by this version, and Flatpak's sandbox-specific plugin paths are not detected or
-supported. Debian and RPM package scripts are never run. AppImages are not treated as OBS plugin
-packages. ELF headers in every supported package format are checked against the host architecture;
-RPM architecture metadata is additionally checked. Symlinks, hard links, and special files are
-rejected rather than materialized.
-Unsupported layouts fail without replacing an existing install.
+The manager installs packages without running package scripts or plugin binaries. Symlinks, hard
+links, and special files in supported archives are rejected rather than materialized.
+
+- **Linux:** installs to `~/.config/obs-studio/plugins`, or
+  `$XDG_CONFIG_HOME/obs-studio/plugins`, using the native OBS legacy plugin layout. OBS 33.0.3 is
+  confirmed to load this configured tree; compatibility with OBS 34 and later is unestablished.
+  `obs-modules/plugins` and Flatpak-specific paths are not supported. ELF headers and RPM
+  architecture metadata are checked without executing the binary.
+- **Windows:** installs the OBS 33 layout
+  `%PROGRAMDATA%\obs-studio\plugins\<name>\<name>.dll` with its `data` directory. Set
+  `OBS_PLUGINS_PATH` to use another plugin root. The default is shared and may require write
+  permission; the manager does not request elevation. Portable OBS plugin roots are not detected.
+- **macOS:** installs a `.plugin` bundle under
+  `~/Library/Application Support/obs-studio/plugins`. `OBS_PLUGINS_PATH` can override that root.
+  Ownership metadata is kept outside the bundle so the installer does not add files to signed
+  bundles. Bundles containing symlinks are rejected.
+
+Windows and macOS layouts are based on OBS 33.0.3 documentation and source; compatibility with
+later OBS layouts is not established. PE and Mach-O headers, including packaged nested code
+binaries, are checked against the architecture reported by the running Python process. If OBS runs
+under Rosetta or another emulation mode, run the manager with a Python interpreter matching the
+OBS process architecture; the manager does not inspect or launch OBS. A matching architecture does
+not guarantee plugin ABI compatibility, valid signatures, available dependencies, or successful
+loading.
+Unsupported layouts fail without replacing an existing install. Debian and RPM package scripts are
+never run, and AppImages are not treated as OBS plugin packages.
 
 For a plugin not listed in the OBS resource catalog, install from a GitHub repository's latest
 release:
@@ -161,16 +178,18 @@ Install ownership is stored separately from the catalog in
 `<plugin directory>/.obs-plugin-manager.json` (override with `--state-file`). Older ownership
 records in the config file are migrated automatically. Each managed plugin directory also has an
 ownership marker; do not manually remove it if you want the manager to update or uninstall that
-plugin.
+plugin. On macOS, the marker is stored in a separate hidden manager-owned sidecar directory to
+avoid changing signed bundle contents.
 
 Updates detect locally modified managed files and refuse to overwrite them unless `--force` is
-passed. Updates match the module name from the installed `.so`; older title-derived directories are
-migrated to that module name when the incoming binary is unchanged in name. Uninstall preserves
-modified files and reports them. `uninstall --force` removes the plugin from its active directory,
-but modified files that cannot be safely deleted remain in a backup directory whose path is reported.
-The same applies to modified files replaced by a forced update. Untracked files or symlinks added
-inside a managed plugin directory cause update and uninstall to stop rather than delete them.
-Existing untracked plugin directories are never overwritten.
+passed. Updates match the platform module name (`.so`, `.dll`, or `.plugin` bundle). Uninstall
+preserves modified files and reports them. On Linux and Windows, individual modified files can be
+retained; macOS bundles are retained whole to avoid leaving an incomplete bundle.
+`uninstall --force` removes the plugin from its active directory, but modified data that cannot be
+safely deleted remains in a backup directory whose path is reported. The same applies to modified
+data replaced by a forced update. Untracked files or symlinks added inside a managed plugin
+directory cause update and uninstall to stop rather than delete them. Existing untracked plugin
+directories are never overwritten.
 
 ## Download rules
 
@@ -230,13 +249,9 @@ mistaking source files for installable builds. The previous upstream `url-match`
 format is still accepted during migration. Replace the example checksum with the actual published
 SHA-256 value; omit the `sha256` field when no checksum is available.
 
-## Planned work
+## Future work
 
-1. Recover cleanly from interrupted install, update, and uninstall transactions, with fault-injection
-   tests for each filesystem/manifest transition.
-2. Automate tagged release builds and checksum publication while keeping Codeberg canonical.
-3. Add Windows and macOS installation layouts with platform-specific fixtures and safety checks.
-4. Add other repository providers when there is a concrete release-source use case.
+Additional repository providers may be added when there is a concrete release-source use case.
 
 Plugin packages are third-party code. Installation only places package files; it does not execute
 or verify their behavior.

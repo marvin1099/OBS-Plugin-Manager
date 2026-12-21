@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import platform
@@ -218,7 +219,7 @@ class InstallManifestStore:
                 temporary_file.flush()
                 os.fsync(temporary_file.fileno())
                 temporary_path = Path(temporary_file.name)
-            os.replace(temporary_path, self.path)
+            _replace_file_durably(temporary_path, self.path)
             _fsync_directory(self.path.parent)
         except (OSError, TypeError, ValueError) as exc:
             raise InstallManifestError(
@@ -227,3 +228,20 @@ class InstallManifestStore:
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
+
+
+def _replace_file_durably(source: Path, destination: Path) -> None:
+    """Atomically replace a file and request write-through durability on Windows."""
+    if os.name != "nt":
+        os.replace(source, destination)
+        return
+    try:
+        move_file = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    except AttributeError as exc:
+        raise OSError("Windows does not provide a durable manifest replacement API.") from exc
+    move_file.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+    move_file.restype = ctypes.c_int
+    flags = 0x00000001 | 0x00000008  # MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if not move_file(str(source), str(destination), flags):
+        error = ctypes.get_last_error()
+        raise OSError(error, ctypes.FormatError(error), str(destination))

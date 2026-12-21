@@ -1,5 +1,27 @@
 # Release notes
 
+## v0.3.0
+
+This release adds native OBS 33.0.3 plugin installation support for Windows and macOS alongside
+the existing Linux support.
+
+- Install the current Windows `<name>/<name>.dll` layout under `%PROGRAMDATA%\obs-studio\plugins`,
+  or use `OBS_PLUGINS_PATH` to select another OBS plugin root. Shared-directory permission errors
+  are reported; the manager never elevates itself.
+- Install macOS `.plugin` bundles into the user's OBS plugin directory and keep ownership metadata
+  outside the bundle so signed bundle contents are not modified.
+- Inspect PE and Mach-O architecture headers without executing plugin code; reject incompatible
+  binaries and unsafe archive links.
+- Retain locally modified macOS bundles whole during update or uninstall instead of leaving partial
+  bundles in OBS's plugin directory.
+- Add Windows/macOS transaction, recovery, path, and binary-fixture coverage and native CI jobs.
+
+Platform layout support is based on OBS 33.0.3 documentation and source. Static architecture checks
+use the architecture reported by the running Python process and do not establish OBS API
+compatibility, signing/trust, dependency availability, or runtime behavior. Portable Windows
+installations are not auto-detected. Linux continues to use the documented native per-user legacy
+layout; OBS 34+ compatibility remains unestablished, and Flatpak is not supported.
+
 ## v0.2.0
 
 This Linux-focused release hardens native per-user OBS plugin installation and recovery.
