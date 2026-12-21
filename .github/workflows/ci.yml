@@ -32,3 +32,24 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv build
       - run: uv run python scripts/build_pyz.py
+
+  native-platforms:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        python-version: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-groups
+      - run: uv run pytest tests/test_cross_platform_installer.py tests/test_platform_paths.py
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .

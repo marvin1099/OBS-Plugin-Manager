@@ -1,4 +1,4 @@
-"""Safe, reversible installation of OBS plugins into the Linux user plugin directory."""
+"""Safe, reversible installation of OBS plugins into supported user plugin directories."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import json
 import lzma
 import os
 import platform
+import plistlib
 import re
 import shutil
 import stat
@@ -37,6 +38,11 @@ try:
 except ImportError:  # pragma: no cover - import/use on Windows and macOS remains supported
     fcntl = None
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - import/use on Windows only
+    msvcrt = None
+
 INSTALLED_PLUGINS_SETTING = "installed_plugins"
 INSTALL_MARKER = ".obs-plugin-manager-install.json"
 TRANSACTION_JOURNAL = ".obs-plugin-manager-transaction.json"
@@ -57,6 +63,35 @@ _RPM_ARCH_ALIASES = {
 _LINUX_ELF_ARCHITECTURES = {
     "x86_64": (2, 1, 62),
     "aarch64": (2, 1, 183),
+}
+_WINDOWS_PE_ARCHITECTURES = {
+    "x86_64": 0x8664,
+    "aarch64": 0xAA64,
+}
+_MACHO_CPU_ARCHITECTURES = {
+    "x86_64": 0x01000007,
+    "aarch64": 0x0100000C,
+}
+_PLATFORM_ARCH_ALIASES = {
+    "amd64": "x86_64",
+    "x64": "x86_64",
+    "x86_64": "x86_64",
+    "arm64": "aarch64",
+    "aarch64": "aarch64",
+}
+_WINDOWS_RESERVED_COMPONENTS = {
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{number}" for number in range(1, 10)),
+    *(f"lpt{number}" for number in range(1, 10)),
+    "com¹",
+    "com²",
+    "com³",
+    "lpt¹",
+    "lpt²",
+    "lpt³",
 }
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9._-]+$")
 _LOCAL_PLUGIN_ID = re.compile(r"^local-[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -81,15 +116,65 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _is_link_or_reparse_point(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _iter_tree_paths(root: Path) -> Iterator[Path]:
+    """Walk without following symlinks, Windows junctions, or other reparse points."""
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        if _is_link_or_reparse_point(directory):
+            raise InstallError(f"Refusing to traverse a linked plugin directory: {directory}.")
+        try:
+            with os.scandir(directory) as entries:
+                children = sorted(entries, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise InstallError(f"Could not inspect plugin directory {directory}: {exc}") from exc
+        child_directories: list[Path] = []
+        for entry in children:
+            path = Path(entry.path)
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise InstallError(f"Could not inspect plugin path {path}: {exc}") from exc
+            yield path
+            is_reparse = stat.S_ISLNK(info.st_mode) or bool(
+                getattr(info, "st_file_attributes", 0) & 0x400
+            )
+            if stat.S_ISDIR(info.st_mode) and not is_reparse:
+                child_directories.append(path)
+        pending.extend(reversed(child_directories))
+
+
+def _safe_windows_component(value: str) -> bool:
+    if not value or any(ord(character) < 32 for character in value):
+        return False
+    if any(character in '<>:"|?*' for character in value) or value.endswith((".", " ")):
+        return False
+    device_name = value.split(".", 1)[0].rstrip(" .").casefold()
+    return device_name not in _WINDOWS_RESERVED_COMPONENTS
+
+
 def default_plugin_directory(system: str | None = None) -> Path:
-    """Return OBS's per-user plugin directory for the host platform."""
+    """Return OBS's standard plugin root, honoring an explicit OBS_PLUGINS_PATH."""
     host = system or platform.system()
     if host == "Linux":
         config_home = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
         return Path(config_home) / "obs-studio/plugins"
+    custom_root = os.environ.get("OBS_PLUGINS_PATH")
+    if custom_root and host in {"Windows", "Darwin"}:
+        return Path(custom_root).expanduser()
     if host == "Windows":
-        appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming"))
-        return appdata / "obs-studio/plugins"
+        program_data = os.environ.get("PROGRAMDATA") or "C:/ProgramData"
+        return Path(program_data) / "obs-studio/plugins"
     if host == "Darwin":
         return Path.home() / "Library/Application Support/obs-studio/plugins"
     raise InstallError(f"OBS user plugin directory is unknown for platform {host!r}.")
@@ -187,13 +272,14 @@ class PluginInstaller:
         self.architecture = architecture or platform.machine()
         self.clock = clock
         self.transaction_journal = self.plugin_root / TRANSACTION_JOURNAL
+        self.marker_root = self.plugin_root.parent / (
+            f".{self.plugin_root.name}.obs-plugin-manager-markers"
+        )
         self._thread_lock = threading.RLock()
         self._lock_depth = 0
         self._retained_backups: set[Path] = set()
-        if self.system.casefold() != "linux":
-            raise InstallError(
-                "Safe plugin installation currently supports Linux user plugin directories only."
-            )
+        if self.system.casefold() not in {"linux", "windows", "darwin"}:
+            raise InstallError(f"Safe plugin installation is not supported on {self.system!r}.")
 
     @property
     def retained_backups(self) -> tuple[Path, ...]:
@@ -247,11 +333,10 @@ class PluginInstaller:
         self._prepare_root()
         package_hash = _sha256_file(archive)
 
-        with self._prepared_plugin(archive) as staged:
-            directory = _staged_module_directory(staged)
+        with self._prepared_plugin(archive) as (staged, directory):
             self._validate_module_directory(directory)
             destination = self.plugin_root / directory
-            if destination.exists() or destination.is_symlink():
+            if destination.exists() or _is_link_or_reparse_point(destination):
                 raise InstallError(
                     f"Refusing to overwrite an existing plugin directory: {destination}."
                 )
@@ -264,7 +349,7 @@ class PluginInstaller:
                 staged,
                 source_url,
             )
-            _write_marker(staged, record)
+            self._write_ownership_marker(staged, record)
             _fsync_tree(staged)
             after = dict(records)
             after[record.plugin_id] = record
@@ -311,7 +396,7 @@ class PluginInstaller:
             package_hash == current.artifact_sha256
             and version == current.version
             and not modified_files
-            and _staged_module_directory(destination) == current.directory
+            and _staged_module_directory(destination, self.system) == current.directory
         ):
             return current
         if modified_files and not force:
@@ -320,9 +405,8 @@ class PluginInstaller:
                 f"{', '.join(modified_files)}. Re-run with --force to replace them."
             )
 
-        with self._prepared_plugin(archive) as staged:
-            module_directory = _staged_module_directory(staged)
-            installed_module_directory = _staged_module_directory(destination)
+        with self._prepared_plugin(archive) as (staged, module_directory):
+            installed_module_directory = _staged_module_directory(destination, self.system)
             self._validate_module_directory(module_directory)
             if module_directory != installed_module_directory:
                 raise InstallError(
@@ -332,7 +416,7 @@ class PluginInstaller:
                 )
             new_destination = self.plugin_root / module_directory
             if new_destination != destination and (
-                new_destination.exists() or new_destination.is_symlink()
+                new_destination.exists() or _is_link_or_reparse_point(new_destination)
             ):
                 raise InstallError(
                     f"Refusing to migrate plugin into an existing directory: {new_destination}."
@@ -346,10 +430,12 @@ class PluginInstaller:
                 staged,
                 source_url if source_url is not None else current.source_url,
             )
-            _write_marker(staged, record)
+            self._write_ownership_marker(staged, record)
             _fsync_tree(destination)
             _fsync_tree(staged)
             backup = self._transaction_path(_BACKUP_PREFIX)
+            if self.system.casefold() == "darwin":
+                self._write_ownership_marker(backup, current)
             after = dict(records)
             after[record.plugin_id] = record
             transaction = self._make_transaction(
@@ -388,13 +474,17 @@ class PluginInstaller:
             () if force else self._modified_files(destination, record, unknown_is_modified=True)
         )
         backup = self._transaction_path(_BACKUP_PREFIX)
-        preserved_hashes = {
-            relative: _sha256_file(destination / relative) for relative in preserved_files
-        }
+        preserved_hashes = (
+            {}
+            if self.system.casefold() == "darwin"
+            else {relative: _sha256_file(destination / relative) for relative in preserved_files}
+        )
         preserve_stage: Path | None = None
-        if preserved_files:
+        if preserved_files and self.system.casefold() != "darwin":
             preserve_stage = self._transaction_path(_STAGE_PREFIX)
             self._prepare_preserved_files(destination, preserve_stage, preserved_hashes)
+        if self.system.casefold() == "darwin":
+            self._write_ownership_marker(backup, record)
         remaining = {key: value for key, value in records.items() if key != plugin_id}
         transaction = self._make_transaction(
             "uninstall",
@@ -442,6 +532,8 @@ class PluginInstaller:
         for relative in record.owned_files:
             path = directory / relative
             if not path.exists():
+                if self.system.casefold() == "darwin":
+                    modified.append(relative)
                 continue
             digest = expected.get(relative)
             if digest is None:
@@ -458,7 +550,7 @@ class PluginInstaller:
         return tuple(modified)
 
     def _prepare_root(self) -> None:
-        if self.plugin_root.is_symlink():
+        if _is_link_or_reparse_point(self.plugin_root):
             raise InstallError(f"Plugin directory cannot be a symlink: {self.plugin_root}.")
         try:
             self.plugin_root.mkdir(parents=True, exist_ok=True)
@@ -498,6 +590,8 @@ class PluginInstaller:
                         raise InstallError(f"Plugin lock is not a regular file: {lock_path}.")
                     lock_file = os.fdopen(descriptor, "a+b")
                 else:
+                    if _is_link_or_reparse_point(lock_path):
+                        raise InstallError(f"Plugin lock cannot be a symbolic link: {lock_path}.")
                     lock_file = lock_path.open("a+b")
             except OSError as exc:
                 raise InstallError(
@@ -507,6 +601,28 @@ class PluginInstaller:
                 try:
                     if fcntl is not None:
                         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                    elif msvcrt is not None:
+                        lock_file.seek(0, os.SEEK_END)
+                        if lock_file.tell() == 0:
+                            lock_file.write(b"\0")
+                            lock_file.flush()
+                        while True:
+                            lock_file.seek(0)
+                            try:
+                                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                                break
+                            except OSError as exc:
+                                if exc.errno not in {
+                                    errno.EACCES,
+                                    errno.EAGAIN,
+                                    errno.EDEADLK,
+                                } and getattr(exc, "winerror", None) not in {33, 36}:
+                                    raise
+                                time.sleep(0.05)
+                    else:
+                        raise InstallError(
+                            "This platform does not provide a safe interprocess plugin lock."
+                        )
                 except OSError as exc:
                     raise InstallError(
                         f"Could not lock plugin directory {self.plugin_root}: {exc}"
@@ -518,6 +634,9 @@ class PluginInstaller:
                     self._lock_depth = 0
                     if fcntl is not None:
                         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
 
     def _make_transaction(
         self,
@@ -570,7 +689,7 @@ class PluginInstaller:
 
     def _write_transaction(self, transaction: Mapping[str, Any]) -> None:
         self._prepare_root()
-        if self.transaction_journal.exists() or self.transaction_journal.is_symlink():
+        if self.transaction_journal.exists() or _is_link_or_reparse_point(self.transaction_journal):
             raise InstallError(
                 f"Pending transaction journal already exists: {self.transaction_journal}."
             )
@@ -598,7 +717,7 @@ class PluginInstaller:
 
     def _read_transaction(self) -> dict[str, Any]:
         path = self.transaction_journal
-        if path.is_symlink() or not path.is_file():
+        if _is_link_or_reparse_point(path) or not path.is_file():
             raise InstallError(f"Transaction journal is not a regular file: {path}.")
         try:
             value = json.loads(
@@ -728,6 +847,8 @@ class PluginInstaller:
 
     def _validate_module_directory(self, directory: str) -> None:
         destination = Path(os.path.abspath(self.plugin_root / directory))
+        if self.system.casefold() == "windows" and not _safe_windows_component(directory):
+            raise InstallError(f"Unsafe Windows plugin directory name: {directory!r}.")
         control_paths = {
             Path(os.path.abspath(self.transaction_journal)),
             Path(os.path.abspath(self.manifest_store.path)),
@@ -744,11 +865,13 @@ class PluginInstaller:
         )
 
     def _recover_pending_transaction(self) -> None:
-        if self.plugin_root.is_symlink():
-            if self.transaction_journal.exists() or self.transaction_journal.is_symlink():
+        if _is_link_or_reparse_point(self.plugin_root):
+            if self.transaction_journal.exists() or _is_link_or_reparse_point(
+                self.transaction_journal
+            ):
                 raise InstallError(f"Plugin directory cannot be a symlink: {self.plugin_root}.")
             return
-        if self.transaction_journal.is_symlink():
+        if _is_link_or_reparse_point(self.transaction_journal):
             raise InstallError(
                 f"Transaction journal cannot be a symlink: {self.transaction_journal}."
             )
@@ -770,8 +893,8 @@ class PluginInstaller:
             if transaction["operation"] == "install":
                 stage = self.plugin_root / transaction["stage"]
                 destination = self.plugin_root / transaction["new_record_object"].directory
-                if (destination.exists() or destination.is_symlink()) and (
-                    stage.exists() or stage.is_symlink()
+                if (destination.exists() or _is_link_or_reparse_point(destination)) and (
+                    stage.exists() or _is_link_or_reparse_point(stage)
                 ):
                     self._abort_conflicted_install(transaction, stage, destination)
                     return
@@ -840,6 +963,8 @@ class PluginInstaller:
             raise InstallError(
                 f"Install was aborted, but modified staged plugin data remains at {stage}."
             )
+        self._remove_external_object_reference(stage.name)
+        self._prune_external_markers()
 
     def _roll_forward_transaction(
         self,
@@ -863,14 +988,14 @@ class PluginInstaller:
                 raise InstallError(
                     "Install transaction conflicts with an existing manifest record."
                 )
-            if destination.exists() or destination.is_symlink():
+            if destination.exists() or _is_link_or_reparse_point(destination):
                 if stage is None or stage.exists():
                     raise InstallError("Install transaction has ambiguous stage/destination paths.")
-                self._verify_owned_tree(destination, new_record)
+                self._verify_complete_owned_tree(destination, new_record)
             else:
                 if stage is None or not stage.exists():
                     raise InstallError("Install transaction lost its staged plugin directory.")
-                self._verify_owned_tree(stage, new_record)
+                self._verify_complete_owned_tree(stage, new_record)
                 _rename_noreplace(stage, destination)
             after[plugin_id] = new_record
 
@@ -882,29 +1007,30 @@ class PluginInstaller:
             if stage is None or backup is None:
                 raise InstallError("Update transaction is missing a stage or backup path.")
             old_destination = self.plugin_root / old_record.directory
-            if backup.exists() or backup.is_symlink():
+            if backup.exists() or _is_link_or_reparse_point(backup):
                 self._verify_owned_tree(backup, old_record)
-                if destination.exists() or destination.is_symlink():
-                    if stage.exists() or not self._is_owned_tree(destination, new_record):
+                if destination.exists() or _is_link_or_reparse_point(destination):
+                    if stage.exists():
                         raise InstallError("Update transaction has ambiguous destination paths.")
+                    self._verify_complete_owned_tree(destination, new_record)
                 else:
                     if not stage.exists():
                         raise InstallError("Update transaction lost its staged plugin directory.")
-                    self._verify_owned_tree(stage, new_record)
+                    self._verify_complete_owned_tree(stage, new_record)
                     _rename_noreplace(stage, destination)
             else:
                 if (
-                    old_destination.is_symlink()
+                    _is_link_or_reparse_point(old_destination)
                     or not old_destination.is_dir()
                     or not stage.exists()
                 ):
                     raise InstallError("Update transaction has ambiguous original plugin paths.")
                 if destination != old_destination and (
-                    destination.exists() or destination.is_symlink()
+                    destination.exists() or _is_link_or_reparse_point(destination)
                 ):
                     raise InstallError("Update transaction destination is already occupied.")
                 self._verify_owned_tree(old_destination, old_record)
-                self._verify_owned_tree(stage, new_record)
+                self._verify_complete_owned_tree(stage, new_record)
                 _rename_noreplace(old_destination, backup)
                 _rename_noreplace(stage, destination)
             after[plugin_id] = new_record
@@ -917,17 +1043,17 @@ class PluginInstaller:
             if backup is None:
                 raise InstallError("Uninstall transaction is missing its backup path.")
             hashes = transaction["preserved_file_hashes"]
-            if backup.exists() or backup.is_symlink():
+            if backup.exists() or _is_link_or_reparse_point(backup):
                 self._verify_owned_tree(backup, old_record)
             else:
-                if destination.is_symlink() or not destination.is_dir():
+                if _is_link_or_reparse_point(destination) or not destination.is_dir():
                     raise InstallError("Uninstall transaction lost its original plugin directory.")
                 self._verify_owned_tree(destination, old_record)
                 _rename_noreplace(destination, backup)
             if hashes:
                 if stage is None:
                     raise InstallError("Uninstall transaction is missing its preservation stage.")
-                if destination.exists() or destination.is_symlink():
+                if destination.exists() or _is_link_or_reparse_point(destination):
                     if stage.exists():
                         raise InstallError("Uninstall transaction has duplicate preservation data.")
                     self._validate_preserved_tree(destination, hashes)
@@ -939,7 +1065,7 @@ class PluginInstaller:
                     _rename_noreplace(stage, destination)
             elif (
                 destination.exists()
-                or destination.is_symlink()
+                or _is_link_or_reparse_point(destination)
                 or (stage is not None and stage.exists())
             ):
                 raise InstallError("Uninstall transaction has unexpected destination data.")
@@ -953,6 +1079,34 @@ class PluginInstaller:
         except InstallError:
             return False
         return True
+
+    def _verify_complete_owned_tree(self, directory: Path, record: InstallRecord) -> None:
+        """Verify a new transaction tree is complete and still matches its recorded hashes."""
+        self._verify_owned_tree(directory, record)
+        expected_hashes = dict(record.owned_file_hashes)
+        if set(expected_hashes) != set(record.owned_files):
+            raise InstallError(
+                f"Ownership hashes are incomplete for {record.title}; "
+                "refusing transaction recovery."
+            )
+        for relative in record.owned_directories:
+            path = directory / relative
+            if _is_link_or_reparse_point(path) or not path.is_dir():
+                raise InstallError(
+                    f"Managed plugin directory is missing or unsafe during transaction recovery: "
+                    f"{relative}."
+                )
+        for relative in record.owned_files:
+            path = directory / relative
+            if _is_link_or_reparse_point(path) or not path.is_file():
+                raise InstallError(
+                    f"Managed plugin file is missing or unsafe during transaction recovery: "
+                    f"{relative}."
+                )
+            if _sha256_file(path) != expected_hashes[relative]:
+                raise InstallError(
+                    f"Managed plugin file changed during transaction recovery: {relative}."
+                )
 
     def _finish_transaction(self, transaction: Mapping[str, Any]) -> None:
         current = self._load_records()
@@ -971,32 +1125,39 @@ class PluginInstaller:
             if current.get(plugin_id) != new_record:
                 raise InstallError("Committed install record does not match the transaction.")
             destination = self.plugin_root / new_record.directory
-            self._verify_owned_tree(destination, new_record)
-            if stage is not None and (stage.exists() or stage.is_symlink()):
+            self._verify_complete_owned_tree(destination, new_record)
+            if stage is not None and (stage.exists() or _is_link_or_reparse_point(stage)):
                 raise InstallError("Committed transaction still has a stage directory.")
         else:
             if plugin_id in current:
                 raise InstallError("Committed uninstall still has a manifest record.")
             if transaction["preserved_file_hashes"]:
-                if stage is None or stage.exists() or stage.is_symlink():
+                if stage is None or stage.exists() or _is_link_or_reparse_point(stage):
                     raise InstallError("Committed uninstall has an unexpected preservation stage.")
                 self._validate_preserved_tree(
                     self.plugin_root / old_record.directory,
                     transaction["preserved_file_hashes"],
                 )
             elif (self.plugin_root / old_record.directory).exists() or (
-                self.plugin_root / old_record.directory
-            ).is_symlink():
+                _is_link_or_reparse_point(self.plugin_root / old_record.directory)
+            ):
                 raise InstallError("Committed uninstall has an unexpected plugin directory.")
 
-        if backup is not None and (backup.exists() or backup.is_symlink()):
+        if backup is not None and (backup.exists() or _is_link_or_reparse_point(backup)):
             allow_modified = (
                 transaction["preserved_file_hashes"] if operation == "uninstall" else {}
             )
             if not self._cleanup_owned_directory(backup, old_record, allow_modified):
                 self._retained_backups.add(backup)
+            else:
+                self._remove_external_object_reference(backup.name)
+        elif backup is not None:
+            self._remove_external_object_reference(backup.name)
+        if stage_name is not None and operation in {"install", "update"}:
+            self._remove_external_object_reference(stage_name)
         self.transaction_journal.unlink(missing_ok=True)
         _fsync_directory_strict(self.plugin_root)
+        self._prune_external_markers()
 
     def _cleanup_owned_directory(
         self,
@@ -1004,10 +1165,14 @@ class PluginInstaller:
         record: InstallRecord,
         allow_modified: Mapping[str, str],
     ) -> bool:
-        if directory.is_symlink() or not directory.is_dir():
+        if _is_link_or_reparse_point(directory) or not directory.is_dir():
             raise InstallError(f"Refusing to clean an unsafe transaction directory: {directory}.")
         marker = directory / INSTALL_MARKER
-        if marker.exists() or marker.is_symlink():
+        if (
+            self.system.casefold() == "darwin"
+            or marker.exists()
+            or _is_link_or_reparse_point(marker)
+        ):
             self._verify_owned_tree(directory, record)
         else:
             self._validate_cleanup_residual(directory, record)
@@ -1023,7 +1188,7 @@ class PluginInstaller:
             path = directory / relative
             if not path.exists():
                 continue
-            if path.is_symlink() or not path.is_file():
+            if _is_link_or_reparse_point(path) or not path.is_file():
                 raise InstallError(f"Refusing to clean unexpected plugin data: {path}.")
             current_hash = _sha256_file(path)
             allowed_hash = allow_modified.get(relative)
@@ -1034,8 +1199,8 @@ class PluginInstaller:
                 return False
             path.unlink()
         _remove_empty_directories(directory, record.owned_directories)
-        if marker.exists():
-            if marker.is_symlink() or not marker.is_file():
+        if self.system.casefold() != "darwin" and marker.exists():
+            if _is_link_or_reparse_point(marker) or not marker.is_file():
                 raise InstallError(f"Refusing to clean an unsafe ownership marker: {marker}.")
             marker.unlink()
         directory.rmdir()
@@ -1044,10 +1209,12 @@ class PluginInstaller:
 
     def _validate_cleanup_residual(self, directory: Path, record: InstallRecord) -> None:
         expected_files = set(record.owned_files)
+        if self.system.casefold() != "darwin":
+            expected_files.add(INSTALL_MARKER)
         expected_directories = set(record.owned_directories)
-        for child in directory.rglob("*"):
+        for child in _iter_tree_paths(directory):
             relative = child.relative_to(directory).as_posix()
-            if child.is_symlink():
+            if _is_link_or_reparse_point(child):
                 raise InstallError(f"Untracked symlink in transaction cleanup: {relative}.")
             if child.is_dir():
                 if relative not in expected_directories:
@@ -1068,7 +1235,7 @@ class PluginInstaller:
         try:
             for relative, expected_hash in sorted(hashes.items()):
                 source_file = source / relative
-                if source_file.is_symlink() or not source_file.is_file():
+                if _is_link_or_reparse_point(source_file) or not source_file.is_file():
                     raise InstallError(f"Locally modified file is missing or unsafe: {relative}.")
                 target = stage / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1083,7 +1250,7 @@ class PluginInstaller:
             raise
 
     def _validate_preserved_tree(self, directory: Path, hashes: Mapping[str, str]) -> None:
-        if directory.is_symlink() or not directory.is_dir():
+        if _is_link_or_reparse_point(directory) or not directory.is_dir():
             raise InstallError(f"Preserved plugin data is missing or unsafe: {directory}.")
         expected_files = set(hashes)
         expected_directories = {
@@ -1093,9 +1260,9 @@ class PluginInstaller:
             if parent.as_posix() != "."
         }
         found_files: set[str] = set()
-        for child in directory.rglob("*"):
+        for child in _iter_tree_paths(directory):
             relative = child.relative_to(directory).as_posix()
-            if child.is_symlink():
+            if _is_link_or_reparse_point(child):
                 raise InstallError(f"Preserved plugin data contains a symlink: {relative}.")
             if child.is_dir():
                 if relative not in expected_directories:
@@ -1120,7 +1287,11 @@ class PluginInstaller:
     ) -> None:
         for relative, expected_hash in hashes.items():
             path = backup / relative
-            if path.is_symlink() or not path.is_file() or _sha256_file(path) != expected_hash:
+            if (
+                _is_link_or_reparse_point(path)
+                or not path.is_file()
+                or _sha256_file(path) != expected_hash
+            ):
                 raise InstallError(
                     f"Locally modified plugin file changed before preservation: {relative}."
                 )
@@ -1143,7 +1314,7 @@ class PluginInstaller:
                 f"Could not inspect plugin directory {self.plugin_root}: {exc}"
             ) from exc
         for directory in children:
-            if directory.is_symlink() or not directory.is_dir():
+            if _is_link_or_reparse_point(directory) or not directory.is_dir():
                 continue
             if not (
                 self._valid_transaction_component(directory.name, _STAGE_PREFIX)
@@ -1153,7 +1324,27 @@ class PluginInstaller:
             if directory.name in managed_directories:
                 continue
             marker = directory / INSTALL_MARKER
-            if marker.is_symlink():
+            if self.system.casefold() == "darwin":
+                if marker.exists() or _is_link_or_reparse_point(marker):
+                    # In-bundle markers are never valid in the signed-bundle format.
+                    continue
+                try:
+                    identity = self._read_external_object_reference(directory.name)
+                    record = self._read_external_record_marker(identity)
+                    if record.plugin_root != str(self.plugin_root.resolve()):
+                        continue
+                    self._verify_owned_tree(directory, record)
+                    if self._modified_files(directory, record):
+                        if self._valid_transaction_component(directory.name, _BACKUP_PREFIX):
+                            self._retained_backups.add(directory)
+                        continue
+                    if self._cleanup_owned_directory(directory, record, {}):
+                        self._remove_external_object_reference(directory.name)
+                except (InstallError, OSError, ValueError):
+                    # Unknown or changed data is not stale data that we can safely remove.
+                    continue
+                continue
+            if _is_link_or_reparse_point(marker):
                 continue
             if not marker.exists():
                 if self._valid_transaction_component(directory.name, _STAGE_PREFIX):
@@ -1190,9 +1381,10 @@ class PluginInstaller:
             except (InstallError, OSError, ValueError):
                 # Unknown or changed data is not stale data that we can safely remove.
                 continue
+        self._prune_external_markers()
 
     @contextmanager
-    def _prepared_plugin(self, archive: Path) -> Iterator[Path]:
+    def _prepared_plugin(self, archive: Path) -> Iterator[tuple[Path, str]]:
         self._prepare_root()
         staged = self._transaction_path(_STAGE_PREFIX)
         try:
@@ -1205,14 +1397,16 @@ class PluginInstaller:
                 try:
                     _extract_package(Path(archive), extracted, self.architecture)
                     _reject_external_install_hooks(extracted)
-                    _build_plugin_layout(extracted, staged, self.system, self.architecture)
+                    module_directory = _build_plugin_layout(
+                        extracted, staged, self.system, self.architecture
+                    )
                 except InstallError:
                     raise
                 except (OSError, tarfile.TarError, zipfile.BadZipFile, ValueError) as exc:
                     raise InstallError(
                         f"Could not prepare plugin archive {archive}: {exc}"
                     ) from exc
-            yield staged
+            yield staged, module_directory
         except OSError as exc:
             raise InstallError(f"Could not create or clean the staging directory: {exc}") from exc
         finally:
@@ -1285,55 +1479,340 @@ class PluginInstaller:
         ):
             raise InstallError(f"Unsafe install directory recorded for {record.title}.")
         destination = self.plugin_root / record.directory
-        if destination.is_symlink() or not destination.is_dir():
+        if _is_link_or_reparse_point(destination) or not destination.is_dir():
             raise InstallError(f"Managed plugin directory is missing or unsafe: {destination}.")
         self._verify_owned_tree(destination, record)
         return destination
 
-    def _verify_owned_tree(self, directory: Path, record: InstallRecord) -> None:
-        if directory.is_symlink() or not directory.is_dir():
-            raise InstallError(f"Managed plugin directory is missing or unsafe: {directory}.")
-        marker = directory / INSTALL_MARKER
-        if marker.is_symlink() or not marker.is_file():
+    def _ensure_external_marker_storage(self) -> tuple[Path, Path]:
+        if _is_link_or_reparse_point(self.marker_root):
             raise InstallError(
-                f"Ownership marker is missing for {record.title}; refusing to change it."
+                f"Ownership metadata directory cannot be a symbolic link: {self.marker_root}."
             )
         try:
-            marker_data = json.loads(
-                marker.read_text(encoding="utf-8"),
+            marker_root_existed = self.marker_root.exists()
+            self.marker_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not marker_root_existed:
+                _fsync_directory_strict(self.marker_root.parent)
+            records_root = self.marker_root / "records"
+            objects_root = self.marker_root / "objects"
+            for directory in (records_root, objects_root):
+                if _is_link_or_reparse_point(directory):
+                    raise InstallError(
+                        f"Ownership metadata directory cannot be a symbolic link: {directory}."
+                    )
+                directory_existed = directory.exists()
+                directory.mkdir(mode=0o700, exist_ok=True)
+                if not directory.is_dir():
+                    raise InstallError(f"Ownership metadata path is not a directory: {directory}.")
+                if not directory_existed:
+                    _fsync_directory_strict(self.marker_root)
+        except OSError as exc:
+            raise InstallError(f"Could not prepare external ownership metadata: {exc}") from exc
+        return records_root, objects_root
+
+    @staticmethod
+    def _record_identity(record: InstallRecord) -> str:
+        serialized = json.dumps(
+            {"plugin_id": record.plugin_id, "record": record.to_mapping()},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+    def _write_external_record_marker(self, record: InstallRecord) -> str:
+        records_root, _ = self._ensure_external_marker_storage()
+        identity = self._record_identity(record)
+        path = records_root / f"{identity}.json"
+        payload = {
+            "schema_version": 1,
+            "identity": identity,
+            "plugin_id": record.plugin_id,
+            "record": record.to_mapping(),
+        }
+        if path.exists() or _is_link_or_reparse_point(path):
+            if _is_link_or_reparse_point(path) or not path.is_file():
+                raise InstallError(f"Unsafe external ownership marker: {path}.")
+            loaded = self._read_external_record_marker(identity)
+            if loaded != record:
+                raise InstallError(f"External ownership marker does not match {record.title}.")
+            return identity
+        self._write_json_noreplace(path, payload)
+        return identity
+
+    def _read_external_record_marker(self, identity: str) -> InstallRecord:
+        if not re.fullmatch(r"[a-f0-9]{64}", identity):
+            raise InstallError("Invalid external ownership marker identity.")
+        records_root = self.marker_root / "records"
+        if (
+            _is_link_or_reparse_point(self.marker_root)
+            or _is_link_or_reparse_point(records_root)
+            or not records_root.is_dir()
+        ):
+            raise InstallError(
+                f"External ownership marker directory is missing or unsafe: {records_root}."
+            )
+        path = records_root / f"{identity}.json"
+        if _is_link_or_reparse_point(path) or not path.is_file():
+            raise InstallError(f"External ownership marker is missing or unsafe: {path}.")
+        try:
+            value = json.loads(
+                path.read_text(encoding="utf-8"),
                 object_pairs_hook=_unique_json_object,
             )
         except (OSError, UnicodeError, ValueError) as exc:
-            raise InstallError(f"Could not verify ownership of {directory}.") from exc
+            raise InstallError(f"Could not read external ownership marker {path}.") from exc
         if (
-            not isinstance(marker_data, Mapping)
-            or not isinstance(marker_data.get("schema_version"), int)
-            or isinstance(marker_data.get("schema_version"), bool)
-            or marker_data.get("schema_version") not in (1, 2)
-            or marker_data.get("plugin_id") != record.plugin_id
-            or marker_data.get("artifact_sha256") != record.artifact_sha256
-            or marker_data.get("owned_files_sha256") != _ownership_digest(record.owned_files)
-            or marker_data.get("owned_directories_sha256")
-            != _ownership_digest(record.owned_directories)
-            or (
-                record.owned_file_hashes
-                and marker_data.get("owned_file_hashes_sha256")
-                != _ownership_hash_digest(record.owned_file_hashes)
-            )
-            or (
-                marker_data.get("schema_version") == 2
-                and marker_data.get("record") != record.to_mapping()
-            )
-            or ("record" in marker_data and marker_data.get("record") != record.to_mapping())
+            not isinstance(value, Mapping)
+            or set(value) != {"schema_version", "identity", "plugin_id", "record"}
+            or value.get("schema_version") != 1
+            or isinstance(value.get("schema_version"), bool)
+            or value.get("identity") != identity
+            or not isinstance(value.get("plugin_id"), str)
+            or not isinstance(value.get("record"), Mapping)
+        ):
+            raise InstallError(f"Malformed external ownership marker: {path}.")
+        record = InstallRecord.from_mapping(value["plugin_id"], value["record"])
+        if self._record_identity(record) != identity:
+            raise InstallError(f"External ownership marker identity does not match: {path}.")
+        return record
+
+    def _write_external_object_reference(self, directory: Path, record: InstallRecord) -> None:
+        name = directory.name
+        if not (
+            self._valid_transaction_component(name, _STAGE_PREFIX)
+            or self._valid_transaction_component(name, _BACKUP_PREFIX)
+        ):
+            return
+        _, objects_root = self._ensure_external_marker_storage()
+        identity = self._write_external_record_marker(record)
+        path = objects_root / f"{name}.json"
+        payload = {"schema_version": 1, "object": name, "identity": identity}
+        if path.exists() or _is_link_or_reparse_point(path):
+            if _is_link_or_reparse_point(path) or not path.is_file():
+                raise InstallError(f"Unsafe external ownership reference: {path}.")
+            existing = self._read_external_object_reference(name)
+            if existing != identity:
+                raise InstallError(f"External ownership reference conflicts with {name}.")
+            return
+        self._write_json_noreplace(path, payload)
+
+    def _read_external_object_reference(self, name: str) -> str:
+        if not (
+            self._valid_transaction_component(name, _STAGE_PREFIX)
+            or self._valid_transaction_component(name, _BACKUP_PREFIX)
+        ):
+            raise InstallError(f"Unsafe external ownership reference name: {name!r}.")
+        objects_root = self.marker_root / "objects"
+        if (
+            _is_link_or_reparse_point(self.marker_root)
+            or _is_link_or_reparse_point(objects_root)
+            or not objects_root.is_dir()
         ):
             raise InstallError(
-                f"Ownership marker does not match {record.title}; refusing to change it."
+                f"External ownership reference directory is missing or unsafe: {objects_root}."
             )
-        expected_files = {*record.owned_files, INSTALL_MARKER}
+        path = objects_root / f"{name}.json"
+        if _is_link_or_reparse_point(path) or not path.is_file():
+            raise InstallError(f"External ownership reference is missing or unsafe: {path}.")
+        try:
+            value = json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique_json_object,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise InstallError(f"Could not read external ownership reference {path}.") from exc
+        if (
+            not isinstance(value, Mapping)
+            or set(value) != {"schema_version", "object", "identity"}
+            or value.get("schema_version") != 1
+            or isinstance(value.get("schema_version"), bool)
+            or value.get("object") != name
+            or not isinstance(value.get("identity"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value["identity"])
+        ):
+            raise InstallError(f"Malformed external ownership reference: {path}.")
+        self._read_external_record_marker(value["identity"])
+        return value["identity"]
+
+    def _write_json_noreplace(self, path: Path, payload: Mapping[str, Any]) -> None:
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                json.dump(payload, temporary_file, sort_keys=True)
+                temporary_file.write("\n")
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+                temporary_path = Path(temporary_file.name)
+            _rename_noreplace(temporary_path, path)
+            _fsync_directory_strict(path.parent)
+        except OSError as exc:
+            raise InstallError(
+                f"Could not write external ownership metadata {path}: {exc}"
+            ) from exc
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+    def _write_ownership_marker(self, directory: Path, record: InstallRecord) -> None:
+        if self.system.casefold() == "darwin":
+            self._write_external_object_reference(directory, record)
+        else:
+            _write_marker(directory, record)
+
+    def _remove_external_object_reference(self, name: str) -> None:
+        if self.system.casefold() != "darwin":
+            return
+        path = self.marker_root / "objects" / f"{name}.json"
+        if not path.exists() and not _is_link_or_reparse_point(path):
+            return
+        self._read_external_object_reference(name)
+        path.unlink()
+        _fsync_directory_strict(path.parent)
+
+    def _prune_external_markers(self) -> None:
+        if self.system.casefold() != "darwin":
+            return
+        if _is_link_or_reparse_point(self.marker_root):
+            raise InstallError(
+                f"Ownership metadata directory cannot be a symbolic link: {self.marker_root}."
+            )
+        current_records = self._load_records()
+        if not self.marker_root.exists():
+            if current_records:
+                raise InstallError(
+                    "External ownership metadata is missing for managed macOS plugin bundles."
+                )
+            return
+        if not self.marker_root.is_dir():
+            raise InstallError(f"Ownership metadata path is not a directory: {self.marker_root}.")
+        records_root, objects_root = self._ensure_external_marker_storage()
+
+        needed: set[str] = {self._record_identity(record) for record in current_records.values()}
+        for identity in tuple(needed):
+            self._read_external_record_marker(identity)
+        journal_objects: set[str] = set()
+        if self.transaction_journal.exists() or _is_link_or_reparse_point(self.transaction_journal):
+            transaction = self._read_transaction()
+            journal_objects = {
+                name for name in (transaction.get("stage"), transaction.get("backup")) if name
+            }
+            for record in (
+                transaction.get("old_record_object"),
+                transaction.get("new_record_object"),
+            ):
+                if isinstance(record, InstallRecord):
+                    needed.add(self._record_identity(record))
+
+        safe_to_prune_records = True
+        for path in tuple(objects_root.iterdir()):
+            if (
+                _is_link_or_reparse_point(path)
+                or not path.is_file()
+                or not path.name.endswith(".json")
+            ):
+                safe_to_prune_records = False
+                continue
+            name = path.name[:-5]
+            try:
+                identity = self._read_external_object_reference(name)
+            except InstallError:
+                # Unknown metadata must block GC rather than authorize deletion.
+                safe_to_prune_records = False
+                continue
+            object_path = self.plugin_root / name
+            if (
+                name not in journal_objects
+                and not object_path.exists()
+                and not _is_link_or_reparse_point(object_path)
+            ):
+                path.unlink()
+                _fsync_directory_strict(objects_root)
+            else:
+                needed.add(identity)
+
+        for path in tuple(records_root.iterdir()):
+            if (
+                _is_link_or_reparse_point(path)
+                or not path.is_file()
+                or not re.fullmatch(r"[a-f0-9]{64}\.json", path.name)
+            ):
+                safe_to_prune_records = False
+                continue
+            try:
+                marker_record = self._read_external_record_marker(path.stem)
+            except InstallError:
+                safe_to_prune_records = False
+                continue
+            if self._record_identity(marker_record) not in needed and safe_to_prune_records:
+                path.unlink()
+                _fsync_directory_strict(records_root)
+
+    def _verify_owned_tree(self, directory: Path, record: InstallRecord) -> None:
+        if _is_link_or_reparse_point(directory) or not directory.is_dir():
+            raise InstallError(f"Managed plugin directory is missing or unsafe: {directory}.")
+        marker = directory / INSTALL_MARKER
+        if self.system.casefold() == "darwin":
+            if marker.exists() or _is_link_or_reparse_point(marker):
+                raise InstallError(
+                    f"Unexpected in-bundle ownership marker for {record.title}; "
+                    "refusing to change it."
+                )
+            external_record = self._read_external_record_marker(self._record_identity(record))
+            if external_record != record:
+                raise InstallError(
+                    f"External ownership marker does not match {record.title}; "
+                    "refusing to change it."
+                )
+            expected_files = set(record.owned_files)
+        else:
+            if _is_link_or_reparse_point(marker) or not marker.is_file():
+                raise InstallError(
+                    f"Ownership marker is missing for {record.title}; refusing to change it."
+                )
+            try:
+                marker_data = json.loads(
+                    marker.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique_json_object,
+                )
+            except (OSError, UnicodeError, ValueError) as exc:
+                raise InstallError(f"Could not verify ownership of {directory}.") from exc
+            if (
+                not isinstance(marker_data, Mapping)
+                or not isinstance(marker_data.get("schema_version"), int)
+                or isinstance(marker_data.get("schema_version"), bool)
+                or marker_data.get("schema_version") not in (1, 2)
+                or marker_data.get("plugin_id") != record.plugin_id
+                or marker_data.get("artifact_sha256") != record.artifact_sha256
+                or marker_data.get("owned_files_sha256") != _ownership_digest(record.owned_files)
+                or marker_data.get("owned_directories_sha256")
+                != _ownership_digest(record.owned_directories)
+                or (
+                    record.owned_file_hashes
+                    and marker_data.get("owned_file_hashes_sha256")
+                    != _ownership_hash_digest(record.owned_file_hashes)
+                )
+                or (
+                    marker_data.get("schema_version") == 2
+                    and marker_data.get("record") != record.to_mapping()
+                )
+                or ("record" in marker_data and marker_data.get("record") != record.to_mapping())
+            ):
+                raise InstallError(
+                    f"Ownership marker does not match {record.title}; refusing to change it."
+                )
+            expected_files = {*record.owned_files, INSTALL_MARKER}
         expected_directories = set(record.owned_directories)
-        for child in directory.rglob("*"):
+        for child in _iter_tree_paths(directory):
             relative = child.relative_to(directory).as_posix()
-            if child.is_symlink():
+            if _is_link_or_reparse_point(child):
                 raise InstallError(
                     f"Untracked symlink found in {record.title}; refusing to change it: {relative}"
                 )
@@ -1358,15 +1837,37 @@ class PluginInstaller:
         return self.plugin_root / f"{prefix}{uuid4().hex}"
 
 
-def _staged_module_directory(staged: Path) -> str:
-    """Derive OBS's plugin directory from its unversioned staged module filename."""
+def _staged_module_directory(staged: Path, system: str = "Linux") -> str:
+    """Derive OBS's plugin directory from the prepared platform-specific module."""
+    host = system.casefold()
+    if host == "windows":
+        if _is_link_or_reparse_point(staged) or not staged.is_dir():
+            raise InstallError("Prepared plugin has no safe Windows module directory.")
+        expected = f"{staged.name}.dll".casefold()
+        if not any(
+            child.is_file()
+            and not _is_link_or_reparse_point(child)
+            and child.name.casefold() == expected
+            for child in staged.iterdir()
+        ):
+            raise InstallError("Prepared Windows plugin directory has no matching module DLL.")
+        return staged.name
+    if host == "darwin":
+        executable = _macos_bundle_executable(staged)
+        expected_directory = f"{executable}.plugin"
+        if staged.name.casefold() != expected_directory.casefold():
+            raise InstallError(
+                f"macOS plugin bundle {staged.name!r} does not match executable {executable!r}."
+            )
+        return expected_directory
+
     module_directory = staged / "bin" / "64bit"
-    if module_directory.is_symlink() or not module_directory.is_dir():
+    if _is_link_or_reparse_point(module_directory) or not module_directory.is_dir():
         raise InstallError("Prepared plugin has no safe Linux module directory.")
 
     names: set[str] = set()
     for binary in module_directory.iterdir():
-        if binary.is_symlink():
+        if _is_link_or_reparse_point(binary):
             if binary.name.casefold().endswith(".so"):
                 raise InstallError(f"Prepared plugin module is a symbolic link: {binary.name}.")
             continue
@@ -1385,6 +1886,31 @@ def _staged_module_directory(staged: Path) -> str:
             "plugin directory."
         )
     return next(iter(names))
+
+
+def _macos_bundle_executable(bundle_contents: Path) -> str:
+    info_path = bundle_contents / "Contents" / "Info.plist"
+    if _is_link_or_reparse_point(info_path) or not info_path.is_file():
+        raise InstallError(f"macOS plugin bundle has no safe Info.plist: {info_path}.")
+    try:
+        with info_path.open("rb") as info_file:
+            info = plistlib.load(info_file)
+    except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+        raise InstallError(f"Could not read macOS plugin bundle metadata: {info_path}.") from exc
+    if not isinstance(info, Mapping):
+        raise InstallError(f"macOS plugin bundle metadata is not a dictionary: {info_path}.")
+    executable = info.get("CFBundleExecutable")
+    if (
+        not isinstance(executable, str)
+        or not executable
+        or executable in {".", ".."}
+        or not _SAFE_COMPONENT.fullmatch(executable)
+    ):
+        raise InstallError(f"macOS plugin bundle has an unsafe executable name: {info_path}.")
+    binary = bundle_contents / "Contents" / "MacOS" / executable
+    if _is_link_or_reparse_point(binary) or not binary.is_file():
+        raise InstallError(f"macOS plugin bundle executable is missing or unsafe: {binary}.")
+    return executable
 
 
 def _recorded_paths(value: Any, field: str) -> tuple[str, ...]:
@@ -1412,9 +1938,9 @@ def _tree_ownership(
     files: list[str] = []
     directories: list[str] = []
     hashes: list[tuple[str, str]] = []
-    for path in sorted(directory.rglob("*")):
+    for path in _iter_tree_paths(directory):
         relative = path.relative_to(directory).as_posix()
-        if path.is_symlink():
+        if _is_link_or_reparse_point(path):
             raise InstallError(f"Refusing to own a symbolic link in a prepared plugin: {relative}")
         if path.is_dir():
             directories.append(relative)
@@ -1423,7 +1949,7 @@ def _tree_ownership(
             hashes.append((relative, _sha256_file(path)))
         else:
             raise InstallError(f"Refusing to own a special file in a prepared plugin: {relative}")
-    return tuple(files), tuple(directories), tuple(hashes)
+    return tuple(sorted(files)), tuple(sorted(directories)), tuple(sorted(hashes))
 
 
 def _ownership_digest(paths: tuple[str, ...]) -> str:
@@ -1492,6 +2018,9 @@ def _write_marker(directory: Path, record: InstallRecord) -> None:
 
 
 def _fsync_directory_strict(path: Path) -> None:
+    if os.name == "nt":
+        # Windows does not expose a portable directory-fsync operation through Python.
+        return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     descriptor = os.open(path, flags)
     try:
@@ -1502,16 +2031,17 @@ def _fsync_directory_strict(path: Path) -> None:
 
 def _fsync_tree(root: Path) -> None:
     """Flush staged/current plugin data and directory entries before a transaction rename."""
-    if root.is_symlink() or not root.is_dir():
+    if _is_link_or_reparse_point(root) or not root.is_dir():
         raise InstallError(f"Cannot durably stage an unsafe plugin directory: {root}.")
     directories = [root]
-    for path in root.rglob("*"):
-        if path.is_symlink():
+    for path in _iter_tree_paths(root):
+        if _is_link_or_reparse_point(path):
             raise InstallError(f"Cannot durably stage a symbolic link: {path}.")
         if path.is_dir():
             directories.append(path)
         elif path.is_file():
-            with path.open("rb") as file:
+            mode = "rb+" if os.name == "nt" else "rb"
+            with path.open(mode) as file:
                 os.fsync(file.fileno())
         else:
             raise InstallError(f"Cannot durably stage a special file: {path}.")
@@ -1521,6 +2051,45 @@ def _fsync_tree(root: Path) -> None:
 
 def _rename_noreplace(source: Path, destination: Path) -> None:
     """Atomically rename a directory without replacing a raced-in destination."""
+    host = platform.system()
+    if host == "Windows":
+        try:
+            move_file = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+        except AttributeError as exc:
+            raise InstallError(
+                "This Windows system cannot safely publish plugin directories."
+            ) from exc
+        move_file.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+        move_file.restype = ctypes.c_int
+        if not move_file(str(source), str(destination), 0x00000008):  # MOVEFILE_WRITE_THROUGH
+            error = ctypes.get_last_error()
+            if error in {80, 183} or destination.exists():  # FILE_EXISTS / ALREADY_EXISTS
+                raise FileExistsError(error, ctypes.FormatError(error), str(destination))
+            raise OSError(error, ctypes.FormatError(error), str(destination))
+        return
+    if host == "Darwin":
+        try:
+            renamex_np = ctypes.CDLL(None, use_errno=True).renamex_np
+        except AttributeError as exc:
+            raise InstallError(
+                "This macOS system cannot safely publish plugin directories."
+            ) from exc
+        renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex_np.restype = ctypes.c_int
+        result = renamex_np(
+            os.fsencode(source),
+            os.fsencode(destination),
+            0x00000004,  # RENAME_EXCL
+        )
+        if result != 0:
+            error = ctypes.get_errno()
+            if error == errno.EEXIST:
+                raise FileExistsError(error, os.strerror(error), str(destination))
+            raise OSError(error, os.strerror(error), str(destination))
+        _fsync_directory_strict(source.parent)
+        if destination.parent != source.parent:
+            _fsync_directory_strict(destination.parent)
+        return
     try:
         renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
     except AttributeError as exc:
@@ -1559,7 +2128,9 @@ def _archive_path(destination: Path, member_name: str, root: Path) -> Path:
     relative = PurePosixPath(normalized)
     if not relative.parts or any(part in {"..", "."} for part in relative.parts):
         raise InstallError(f"Archive contains an unsafe path: {member_name!r}.")
-    if relative.name == INSTALL_MARKER:
+    if os.name == "nt" and any(not _safe_windows_component(part) for part in relative.parts):
+        raise InstallError(f"Archive contains a Windows-unsafe path: {member_name!r}.")
+    if relative.name.casefold() == INSTALL_MARKER.casefold():
         raise InstallError("Archive uses a reserved OBS Plugin Manager ownership marker name.")
     target = destination.joinpath(*relative.parts)
     try:
@@ -1984,6 +2555,182 @@ def _reject_external_install_hooks(extracted: Path) -> None:
         )
 
 
+def _normalize_platform_architecture(value: str) -> str:
+    normalized = value.strip().casefold()
+    return _PLATFORM_ARCH_ALIASES.get(normalized, normalized)
+
+
+def _validate_windows_plugin_binary(path: Path, host_architecture: str) -> None:
+    normalized_host = _normalize_platform_architecture(host_architecture)
+    expected_machine = _WINDOWS_PE_ARCHITECTURES.get(normalized_host)
+    if expected_machine is None:
+        supported = ", ".join(sorted(_WINDOWS_PE_ARCHITECTURES))
+        raise InstallError(
+            f"Unsupported Windows host architecture {normalized_host!r}; "
+            f"supported architectures are {supported}."
+        )
+
+    try:
+        with path.open("rb") as binary:
+            file_size = os.fstat(binary.fileno()).st_size
+            dos_header = binary.read(64)
+            if len(dos_header) < 64 or dos_header[:2] != b"MZ":
+                raise InstallError(f"Plugin module {path.name!r} is not a Windows PE binary.")
+            pe_offset = int.from_bytes(dos_header[0x3C:0x40], "little")
+            if pe_offset < 64 or pe_offset + 26 > file_size:
+                raise InstallError(f"Plugin module {path.name!r} has a malformed PE header.")
+            binary.seek(pe_offset)
+            pe_header = binary.read(26)
+    except OSError as exc:
+        raise InstallError(f"Could not read Windows plugin module {path}: {exc}") from exc
+
+    if len(pe_header) != 26 or pe_header[:4] != b"PE\0\0":
+        raise InstallError(f"Plugin module {path.name!r} has a malformed PE header.")
+    machine = int.from_bytes(pe_header[4:6], "little")
+    optional_size = int.from_bytes(pe_header[20:22], "little")
+    characteristics = int.from_bytes(pe_header[22:24], "little")
+    optional_magic = int.from_bytes(pe_header[24:26], "little")
+    if optional_size < 2 or pe_offset + 24 + optional_size > file_size:
+        raise InstallError(f"Plugin module {path.name!r} has a malformed PE optional header.")
+    if not characteristics & 0x2000:  # IMAGE_FILE_DLL
+        raise InstallError(f"Plugin module {path.name!r} is not a Windows DLL.")
+    if optional_magic != 0x20B:  # IMAGE_NT_OPTIONAL_HDR64_MAGIC
+        raise InstallError(f"Plugin module {path.name!r} is not a 64-bit Windows DLL.")
+    if machine != expected_machine:
+        raise InstallError(
+            f"Plugin module {path.name!r} does not match host architecture "
+            f"{normalized_host!r} (PE machine 0x{machine:04x})."
+        )
+
+
+def _macho_header(data: bytes) -> tuple[str, int, int] | None:
+    formats = {
+        b"\xfe\xed\xfa\xce": ("big", 28),
+        b"\xce\xfa\xed\xfe": ("little", 28),
+        b"\xfe\xed\xfa\xcf": ("big", 32),
+        b"\xcf\xfa\xed\xfe": ("little", 32),
+    }
+    format_info = formats.get(data[:4])
+    if format_info is None:
+        return None
+    byte_order, header_size = format_info
+    if len(data) < header_size:
+        raise InstallError("Mach-O plugin binary has a truncated header.")
+    cpu_type = int.from_bytes(data[4:8], byte_order)
+    file_type = int.from_bytes(data[12:16], byte_order)
+    return byte_order, cpu_type, file_type
+
+
+def _is_macho_binary(path: Path) -> bool:
+    try:
+        with path.open("rb") as binary:
+            magic = binary.read(4)
+    except OSError as exc:
+        raise InstallError(f"Could not inspect macOS plugin file {path}: {exc}") from exc
+    return magic in {
+        b"\xfe\xed\xfa\xce",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf",
+        b"\xbf\xba\xfe\xca",
+    }
+
+
+def _validate_macos_plugin_binary(
+    path: Path,
+    host_architecture: str,
+    *,
+    allow_executable: bool = False,
+) -> None:
+    normalized_host = _normalize_platform_architecture(host_architecture)
+    expected_cpu = _MACHO_CPU_ARCHITECTURES.get(normalized_host)
+    if expected_cpu is None:
+        supported = ", ".join(sorted(_MACHO_CPU_ARCHITECTURES))
+        raise InstallError(
+            f"Unsupported macOS host architecture {normalized_host!r}; "
+            f"supported architectures are {supported}."
+        )
+
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as binary:
+            header = binary.read(32)
+            thin = _macho_header(header)
+            if thin is not None:
+                _, cpu_type, file_type = thin
+                if cpu_type != expected_cpu:
+                    raise InstallError(
+                        f"macOS plugin binary {path.name!r} does not contain host architecture "
+                        f"{normalized_host!r}."
+                    )
+                allowed_file_types = {6, 8}  # MH_DYLIB or MH_BUNDLE
+                if allow_executable:
+                    allowed_file_types.add(2)  # MH_EXECUTE, for nested helper tools
+                if file_type not in allowed_file_types:
+                    raise InstallError(
+                        f"macOS plugin binary {path.name!r} is not a loadable Mach-O bundle."
+                    )
+                return
+
+            fat_formats = {
+                b"\xca\xfe\xba\xbe": ("big", 20),
+                b"\xbe\xba\xfe\xca": ("little", 20),
+                b"\xca\xfe\xba\xbf": ("big", 32),
+                b"\xbf\xba\xfe\xca": ("little", 32),
+            }
+            fat_info = fat_formats.get(header[:4])
+            if fat_info is None or len(header) < 8:
+                raise InstallError(f"macOS plugin binary {path.name!r} is not a Mach-O binary.")
+            byte_order, entry_size = fat_info
+            count = int.from_bytes(header[4:8], byte_order)
+            if count < 1 or count > 64 or 8 + count * entry_size > file_size:
+                raise InstallError(f"macOS plugin binary {path.name!r} has a malformed fat header.")
+            binary.seek(8)
+            table = binary.read(count * entry_size)
+            if len(table) != count * entry_size:
+                raise InstallError(f"macOS plugin binary {path.name!r} has a truncated fat header.")
+            matching_slice: tuple[int, int] | None = None
+            for index in range(count):
+                entry = table[index * entry_size : (index + 1) * entry_size]
+                cpu_type = int.from_bytes(entry[0:4], byte_order)
+                if entry_size == 20:
+                    offset = int.from_bytes(entry[8:12], byte_order)
+                    size = int.from_bytes(entry[12:16], byte_order)
+                else:
+                    offset = int.from_bytes(entry[8:16], byte_order)
+                    size = int.from_bytes(entry[16:24], byte_order)
+                if offset < 8 + count * entry_size or size < 28 or offset + size > file_size:
+                    raise InstallError(
+                        f"macOS plugin binary {path.name!r} has an invalid fat slice."
+                    )
+                if cpu_type == expected_cpu:
+                    matching_slice = (offset, size)
+            if matching_slice is None:
+                raise InstallError(
+                    f"macOS plugin binary {path.name!r} does not contain host architecture "
+                    f"{normalized_host!r}."
+                )
+            offset, size = matching_slice
+            binary.seek(offset)
+            slice_header = binary.read(min(size, 32))
+    except InstallError:
+        raise
+    except OSError as exc:
+        raise InstallError(f"Could not read macOS plugin binary {path}: {exc}") from exc
+
+    slice_info = _macho_header(slice_header)
+    if slice_info is None or slice_info[1] != expected_cpu:
+        raise InstallError(f"macOS plugin binary {path.name!r} has a malformed target slice.")
+    allowed_file_types = {6, 8}  # MH_DYLIB or MH_BUNDLE
+    if allow_executable:
+        allowed_file_types.add(2)  # MH_EXECUTE, for nested helper tools
+    if slice_info[2] not in allowed_file_types:
+        raise InstallError(f"macOS plugin binary {path.name!r} is not a loadable Mach-O bundle.")
+
+
 def _is_linux_plugin_binary(path: Path) -> bool:
     name = path.name.casefold()
     return name.endswith(".so") or re.search(r"\.so\.\d", name) is not None
@@ -2051,6 +2798,19 @@ def _validate_linux_plugin_binaries(binaries: list[Path], host_architecture: str
 def _copy_tree(source: Path, destination: Path) -> None:
     if source.is_dir():
         shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=False)
+
+
+def _validate_casefold_unique_paths(root: Path) -> None:
+    seen: set[str] = set()
+    for path in root.rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        key = relative.casefold()
+        if key in seen:
+            raise InstallError(
+                f"Plugin archive contains paths that collide on a case-insensitive filesystem: "
+                f"{relative!r}."
+            )
+        seen.add(key)
 
 
 def _directories_named(parent: Path, name: str) -> list[Path]:
@@ -2143,9 +2903,110 @@ def _build_plugin_layout(
     destination: Path,
     system: str,
     host_architecture: str | None = None,
-) -> None:
-    if system.casefold() != "linux":
-        raise InstallError("Only Linux plugin archives can be installed by this version.")
+) -> str:
+    host = system.casefold()
+    architecture = host_architecture or platform.machine()
+    if host == "windows":
+        _validate_casefold_unique_paths(extracted)
+        dlls = [
+            path
+            for path in extracted.rglob("*")
+            if path.is_file() and path.suffix.casefold() == ".dll"
+        ]
+        if not dlls:
+            raise InstallError("Archive does not contain a Windows OBS plugin DLL.")
+        primary = [
+            path
+            for path in dlls
+            if path.parent == extracted or path.stem.casefold() == path.parent.name.casefold()
+        ]
+        if len(primary) != 1:
+            raise InstallError(
+                "Archive does not contain one unambiguous OBS plugin DLL in the OBS 33 layout."
+            )
+        primary_binary = primary[0]
+        module_name = primary_binary.stem
+        if (
+            not module_name
+            or module_name in {".", ".."}
+            or not _SAFE_COMPONENT.fullmatch(module_name)
+            or not _safe_windows_component(module_name)
+        ):
+            raise InstallError(
+                f"Prepared plugin has an unsafe module filename: {primary_binary.name}."
+            )
+        module_root = primary_binary.parent
+        root_binaries: list[Path] = []
+        for path in _iter_tree_paths(module_root):
+            if _is_link_or_reparse_point(path):
+                raise InstallError(
+                    f"Windows plugin package contains a link or reparse point: {path}."
+                )
+            if path.is_file() and path.suffix.casefold() == ".dll":
+                root_binaries.append(path)
+        for binary in root_binaries:
+            _validate_windows_plugin_binary(binary, architecture)
+        try:
+            shutil.copytree(module_root, destination, symlinks=False)
+        except OSError as exc:
+            raise InstallError(f"Could not prepare Windows plugin layout: {exc}") from exc
+        if not any(
+            path.is_file() and path.name.casefold() == f"{module_name}.dll".casefold()
+            for path in destination.iterdir()
+        ):
+            raise InstallError("Prepared Windows plugin directory has no matching module DLL.")
+        return module_name
+
+    if host == "darwin":
+        _validate_casefold_unique_paths(extracted)
+        bundles = [
+            path
+            for path in extracted.rglob("*")
+            if path.is_dir() and path.name.casefold().endswith(".plugin")
+        ]
+        if len(bundles) != 1:
+            raise InstallError(
+                "Archive must contain exactly one macOS OBS plugin bundle in the OBS 33 layout."
+            )
+        bundle = bundles[0]
+        executable = _macos_bundle_executable(bundle)
+        if bundle.stem.casefold() != executable.casefold():
+            raise InstallError(
+                f"macOS plugin bundle {bundle.name!r} does not match executable {executable!r}."
+            )
+        info_path = bundle / "Contents" / "Info.plist"
+        try:
+            with info_path.open("rb") as info_file:
+                info = plistlib.load(info_file)
+        except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+            raise InstallError(
+                f"Could not read macOS plugin bundle metadata: {info_path}."
+            ) from exc
+        if isinstance(info, Mapping) and info.get("CFBundlePackageType") not in {None, "BNDL"}:
+            raise InstallError(f"macOS plugin bundle has an unsupported package type: {info_path}.")
+        binary = bundle / "Contents" / "MacOS" / executable
+        code_binaries: list[Path] = []
+        for path in _iter_tree_paths(bundle):
+            if _is_link_or_reparse_point(path):
+                raise InstallError(f"macOS plugin bundle contains a link or reparse point: {path}.")
+            if path.is_file() and _is_macho_binary(path):
+                code_binaries.append(path)
+        if binary not in code_binaries:
+            raise InstallError(f"macOS plugin bundle executable is not a Mach-O file: {binary}.")
+        for code_binary in code_binaries:
+            _validate_macos_plugin_binary(
+                code_binary,
+                architecture,
+                allow_executable=code_binary != binary,
+            )
+        try:
+            shutil.copytree(bundle, destination, symlinks=False)
+        except OSError as exc:
+            raise InstallError(f"Could not prepare macOS plugin bundle: {exc}") from exc
+        return f"{executable}.plugin"
+
+    if host != "linux":
+        raise InstallError(f"Safe plugin installation is not supported on {system!r}.")
     binaries = [
         path for path in extracted.rglob("*") if path.is_file() and _is_linux_plugin_binary(path)
     ]
@@ -2202,7 +3063,7 @@ def _build_plugin_layout(
             and binary.parent.name.casefold() in {"64bit", "x86_64", "amd64"}
         }
         primary_binary = _primary_linux_plugin_binary(selected_binaries, primary_directories)
-        _validate_linux_plugin_binaries(selected_binaries, host_architecture or platform.machine())
+        _validate_linux_plugin_binaries(selected_binaries, architecture)
         destination.mkdir(parents=True, exist_ok=True)
         # OBS 33's legacy loader uses bin/64bit. Normalize package aliases such
         # as bin/x86_64 and bin/amd64 instead of copying an undiscoverable path.
@@ -2217,7 +3078,7 @@ def _build_plugin_layout(
             binary for binary in binaries if binary == binary_dir or binary_dir in binary.parents
         ]
         primary_binary = _primary_linux_plugin_binary(selected_binaries, {binary_dir})
-        _validate_linux_plugin_binaries(selected_binaries, host_architecture or platform.machine())
+        _validate_linux_plugin_binaries(selected_binaries, architecture)
         destination.mkdir(parents=True, exist_ok=True)
         _copy_tree(binary_dir, destination / "bin" / "64bit")
         binary_root = binary_dir
@@ -2240,3 +3101,4 @@ def _build_plugin_layout(
         for path in (destination / "bin").rglob("*")
     ):
         raise InstallError("Prepared plugin directory does not contain a Linux shared library.")
+    return primary_binary.name[:-3]
