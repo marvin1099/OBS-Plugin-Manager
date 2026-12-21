@@ -29,6 +29,41 @@ def test_versioned_rules_merge_defaults_host_and_plugin_override() -> None:
     assert effective["asset_patterns"]["linux"]
 
 
+def test_compatibility_metadata_merges_and_validates_flatpak_fields() -> None:
+    rules = DownloadRules.from_mapping(
+        {
+            "schema_version": 1,
+            "defaults": {
+                "compatibility": {
+                    "targets": ["native", "flatpak"],
+                    "minimum_obs_version": "33.0",
+                }
+            },
+            "plugins": {
+                "42": {
+                    "compatibility": {
+                        "architectures": ["x86_64"],
+                        "maximum_obs_version": "33.0.3",
+                        "flatpak_extension_id": "com.obsproject.Studio.Plugin.Example",
+                        "flatpak_branch": "stable",
+                    }
+                }
+            },
+        }
+    )
+
+    compatibility = rules.for_plugin("42", "https://github.com/example/plugin")["compatibility"]
+
+    assert compatibility == {
+        "targets": ["native", "flatpak"],
+        "minimum_obs_version": "33.0",
+        "architectures": ["x86_64"],
+        "maximum_obs_version": "33.0.3",
+        "flatpak_extension_id": "com.obsproject.Studio.Plugin.Example",
+        "flatpak_branch": "stable",
+    }
+
+
 def test_legacy_upstream_rules_are_still_supported() -> None:
     rules = DownloadRules.from_mapping(
         {
@@ -177,6 +212,28 @@ def test_invalid_rule_types_and_urls_are_rejected() -> None:
                                 "sha256": "not-a-digest",
                             }
                         ]
+                    }
+                },
+            }
+        )
+
+    with pytest.raises(DownloadRulesError, match="compatibility.targets"):
+        DownloadRules.from_mapping(
+            {
+                "schema_version": 1,
+                "plugins": {"42": {"compatibility": {"targets": ["flatpack"]}}},
+            }
+        )
+
+    with pytest.raises(DownloadRulesError, match="Flatpak extension ID"):
+        DownloadRules.from_mapping(
+            {
+                "schema_version": 1,
+                "plugins": {
+                    "42": {
+                        "compatibility": {
+                            "flatpak_extension_id": "org.example.NotAnOBSPlugin",
+                        }
                     }
                 },
             }

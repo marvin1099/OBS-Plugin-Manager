@@ -93,3 +93,8 @@ class PluginDetails:
     supported_platforms: tuple[str, ...] = ()
     minimum_obs_version: str | None = None
     bit_versions: tuple[str, ...] = ()
+    maximum_obs_version: str | None = None
+    architectures: tuple[str, ...] = ()
+    targets: tuple[str, ...] = ()
+    flatpak_extension_id: str | None = None
+    flatpak_branch: str | None = None

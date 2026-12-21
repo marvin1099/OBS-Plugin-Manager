@@ -1,5 +1,18 @@
 # Release notes
 
+## v0.4.0
+
+- Use OBS's current Linux per-user plugin root by default while keeping manager-tracked legacy roots
+  selectable and supporting both layouts in synthetic archive tests.
+- Normalize supported legacy and current Linux plugin archive layouts without running package
+  scripts or plugin code.
+- Prefer manager-installable archives during install/update resolution; native installers, disk
+  images, and Flatpak packages remain available only through `download`.
+- Add advisory compatibility metadata for OBS version bounds, CPU architectures, native/Flatpak
+  targets, and Flatpak extension refs.
+- Add read-only discovery of OBS Flatpak plugin extensions from configured remotes. Extensions are
+  never installed by OBS Plugin Manager.
+
 ## v0.3.0
 
 This release adds native OBS 33.0.3 plugin installation support for Windows and macOS alongside

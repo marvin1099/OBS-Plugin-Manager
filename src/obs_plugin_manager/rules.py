@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from pathlib import Path
@@ -19,6 +20,17 @@ from obs_plugin_manager.storage import CatalogStore
 DEFAULT_RULES_URL = "https://codeberg.org/marvin1099/OBS-Plugin-Manager/raw/branch/main/data/obs-plugin-platforms.json"
 RULE_CACHE_TTL = 24 * 60 * 60
 MAX_RULES_BYTES = 1_000_000
+_FLATPAK_EXTENSION_ID = re.compile(r"^com\.obsproject\.Studio\.Plugin\.[A-Za-z0-9][A-Za-z0-9.-]*$")
+_COMPATIBILITY_ARCHITECTURES = {
+    "x86_64",
+    "amd64",
+    "x64",
+    "aarch64",
+    "arm64",
+    "i386",
+    "i686",
+    "x86",
+}
 
 BUILTIN_DEFAULTS: dict[str, Any] = {
     "provider": "auto",
@@ -30,6 +42,7 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
             "*win*{arch_raw}*.zip",
             "*windows*.zip",
             "*win64*.zip",
+            "*.msi",
             "*.exe",
             "*.zip",
         ],
@@ -61,6 +74,9 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
             "*.zip",
             "*.tar.gz",
             "*.tar.xz",
+            "*.appimage",
+            "*.flatpak",
+            "*.flatpakref",
         ],
     },
     "exclude_patterns": [
@@ -243,6 +259,77 @@ def _validate_rule_set(rules: Mapping[str, Any], label: str) -> None:
         value = rules.get(key)
         if value is not None and not isinstance(value, bool):
             raise DownloadRulesError(f"'{label}.{key}' must be a boolean.")
+
+    compatibility = rules.get("compatibility")
+    if compatibility is not None:
+        _validate_compatibility(compatibility, f"{label}.compatibility")
+
+
+def _validate_compatibility(value: Any, label: str) -> None:
+    if not isinstance(value, Mapping):
+        raise DownloadRulesError(f"'{label}' must be a JSON object.")
+    allowed = {
+        "minimum_obs_version",
+        "maximum_obs_version",
+        "architectures",
+        "targets",
+        "flatpak_extension_id",
+        "flatpak_branch",
+    }
+    unknown = set(value) - allowed
+    if unknown:
+        raise DownloadRulesError(
+            f"'{label}' contains unsupported field(s): {', '.join(sorted(map(str, unknown)))}."
+        )
+
+    for key in ("minimum_obs_version", "maximum_obs_version"):
+        version = value.get(key)
+        if version is not None and (not isinstance(version, str) or not version.strip()):
+            raise DownloadRulesError(f"'{label}.{key}' must be a non-empty version string.")
+
+    architectures = value.get("architectures")
+    if architectures is not None and (
+        not isinstance(architectures, list)
+        or not architectures
+        or not all(
+            isinstance(architecture, str)
+            and architecture.casefold() in _COMPATIBILITY_ARCHITECTURES
+            for architecture in architectures
+        )
+    ):
+        raise DownloadRulesError(
+            f"'{label}.architectures' must be a non-empty list of supported architecture names."
+        )
+
+    targets = value.get("targets")
+    if targets is not None and (
+        not isinstance(targets, list)
+        or not targets
+        or not all(
+            isinstance(target, str) and target in {"native", "flatpak"} for target in targets
+        )
+    ):
+        raise DownloadRulesError(
+            f"'{label}.targets' must be a non-empty list containing only native and/or flatpak."
+        )
+
+    extension_id = value.get("flatpak_extension_id")
+    if extension_id is not None and (
+        not isinstance(extension_id, str) or not _FLATPAK_EXTENSION_ID.fullmatch(extension_id)
+    ):
+        raise DownloadRulesError(
+            f"'{label}.flatpak_extension_id' must be a valid OBS Flatpak extension ID."
+        )
+
+    branch = value.get("flatpak_branch")
+    if branch is not None and branch not in {"stable", "test"}:
+        raise DownloadRulesError(
+            f"'{label}.flatpak_branch' must be stable or test, as supported by OBS Flatpak."
+        )
+    if branch is not None and extension_id is None:
+        raise DownloadRulesError(
+            f"'{label}.flatpak_branch' requires a flatpak_extension_id in the same object."
+        )
 
 
 def current_platform_name(system: str | None = None) -> str:

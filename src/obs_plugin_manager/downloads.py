@@ -11,7 +11,7 @@ import platform
 import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
@@ -52,6 +52,29 @@ class DownloadedArtifact:
     size: int
     sha256: str
     source_url: str
+
+
+_NON_ARCHIVE_INSTALLER_SUFFIXES = {
+    ".appimage",
+    ".dmg",
+    ".exe",
+    ".flatpak",
+    ".flatpakref",
+    ".msi",
+    ".pkg",
+}
+
+
+def is_installable_candidate(candidate: DownloadCandidate) -> bool:
+    """Return false for platform installers that this manager must not execute."""
+    return Path(candidate.name).suffix.casefold() not in _NON_ARCHIVE_INSTALLER_SUFFIXES
+
+
+def installable_candidates(
+    candidates: Sequence[DownloadCandidate],
+) -> list[DownloadCandidate]:
+    """Keep package archives while leaving executable and desktop installers downloadable."""
+    return [candidate for candidate in candidates if is_installable_candidate(candidate)]
 
 
 class PluginDetailsSource(Protocol):
@@ -165,7 +188,11 @@ class DownloadResolver:
         architecture: str | None = None,
         json_fetcher: JsonFetcher | None = None,
         timeout: float = 20.0,
+        target: str = "native",
+        installable_only: bool = False,
     ) -> None:
+        if target not in {"native", "flatpak"}:
+            raise ValueError(f"Unsupported plugin installation target: {target!r}.")
         self.platform_name = current_platform_name(system)
         machine = (architecture or platform.machine()).casefold()
         self.architecture_raw = machine
@@ -180,6 +207,8 @@ class DownloadResolver:
             "x86": "x86",
         }.get(machine, machine)
         self.json_fetcher = json_fetcher or (lambda url: _fetch_json(url, timeout))
+        self.target = target
+        self.installable_only = installable_only
 
     def resolve(
         self,
@@ -195,6 +224,35 @@ class DownloadResolver:
             or plugin.url
         )
         effective = rules.for_plugin(plugin.plugin_id, str(initial_source or ""))
+        compatibility = effective.get("compatibility", {})
+        targets = compatibility.get("targets", [])
+        if targets and self.target not in targets:
+            supported = " and ".join(str(item).capitalize() for item in targets)
+            raise DownloadResolutionError(
+                f"{plugin.title or plugin.plugin_id} only targets {supported}; "
+                "native package installation cannot use that release."
+            )
+        architectures = compatibility.get("architectures", [])
+        if architectures:
+            machine = {
+                "x64": "x86_64",
+                "arm64": "aarch64",
+                "x86": "i686",
+            }.get(self.architecture, self.architecture)
+            supported_architectures = {
+                {
+                    "amd64": "x86_64",
+                    "x64": "x86_64",
+                    "arm64": "aarch64",
+                    "i386": "i686",
+                }.get(architecture.casefold(), architecture.casefold())
+                for architecture in architectures
+            }
+            if machine not in supported_architectures:
+                raise DownloadResolutionError(
+                    f"{plugin.title or plugin.plugin_id} does not provide a "
+                    f"{machine} build (declared: {', '.join(architectures)})."
+                )
         source_url = str(effective.get("source_url") or details.source_url or "")
         download_url = str(effective.get("download_url") or details.download_url or "")
         direct_urls = effective.get("direct_download_urls", [])
@@ -242,6 +300,9 @@ class DownloadResolver:
                     )
                 )
             if resolved_candidates:
+                if self.installable_only:
+                    installable = installable_candidates(resolved_candidates)
+                    return installable or resolved_candidates
                 return resolved_candidates
 
         if effective.get("download_url"):
@@ -369,6 +430,14 @@ class DownloadResolver:
         excludes = rules.get("exclude_patterns", [])
         if not isinstance(excludes, Sequence) or isinstance(excludes, str):
             excludes = []
+        if self.installable_only:
+            installable = _select_best_match(
+                installable_candidates(candidates),
+                patterns,
+                excludes,
+            )
+            if installable:
+                return installable
         return _select_best_match(candidates, patterns, excludes)
 
     def _repository_file_candidates(
@@ -431,6 +500,14 @@ class DownloadResolver:
         excludes = rules.get("exclude_patterns", [])
         if not isinstance(excludes, Sequence) or isinstance(excludes, str):
             excludes = []
+        if self.installable_only:
+            installable = _select_best_match(
+                installable_candidates(candidates),
+                patterns,
+                excludes,
+            )
+            if installable:
+                return installable
         return _select_best_match(candidates, patterns, excludes)
 
     def _expand_url(self, url: str, plugin: Plugin, source_url: str) -> str:
@@ -604,7 +681,9 @@ class PluginDownloadService:
     ) -> list[DownloadCandidate]:
         """Resolve an explicitly supplied source without requiring a catalog resource ID."""
         download_rules = self.rules.load(force_refresh=force_refresh_rules)
-        return self.resolver.resolve(plugin, details, download_rules)
+        effective = download_rules.for_plugin(plugin.plugin_id, details.source_url or plugin.url)
+        enriched_details = _apply_rule_compatibility(details, effective.get("compatibility", {}))
+        return self.resolver.resolve(plugin, enriched_details, download_rules)
 
     def resolve_with_details(
         self,
@@ -620,7 +699,10 @@ class PluginDownloadService:
                 f"Plugin {plugin_id} is not in the local catalog. Refresh the catalog first."
             )
         details = self.forum.fetch_plugin_details(plugin)
-        candidates = self.resolve_source(plugin, details, force_refresh_rules)
+        download_rules = self.rules.load(force_refresh=force_refresh_rules)
+        effective = download_rules.for_plugin(plugin_id, details.source_url or plugin.url)
+        details = _apply_rule_compatibility(details, effective.get("compatibility", {}))
+        candidates = self.resolver.resolve(plugin, details, download_rules)
         return plugin, details, candidates
 
     def download(
@@ -634,6 +716,30 @@ class PluginDownloadService:
 def _filename_from_url(url: str) -> str:
     path = unquote(urlsplit(url).path)
     return path.rsplit("/", maxsplit=1)[-1]
+
+
+def _apply_rule_compatibility(
+    details: PluginDetails,
+    compatibility: Mapping[str, Any],
+) -> PluginDetails:
+    """Add explicit release-rule compatibility declarations to forum metadata."""
+    architectures = compatibility.get("architectures")
+    targets = compatibility.get("targets")
+    return replace(
+        details,
+        minimum_obs_version=compatibility.get("minimum_obs_version", details.minimum_obs_version),
+        maximum_obs_version=compatibility.get(
+            "maximum_obs_version",
+            details.maximum_obs_version,
+        ),
+        architectures=details.architectures if architectures is None else tuple(architectures),
+        targets=details.targets if targets is None else tuple(targets),
+        flatpak_extension_id=compatibility.get(
+            "flatpak_extension_id",
+            details.flatpak_extension_id,
+        ),
+        flatpak_branch=compatibility.get("flatpak_branch", details.flatpak_branch),
+    )
 
 
 def _safe_filename(name: str) -> str:

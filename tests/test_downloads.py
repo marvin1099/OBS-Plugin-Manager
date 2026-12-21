@@ -11,6 +11,7 @@ from obs_plugin_manager.downloads import (
     ArtifactDownloader,
     DownloadCandidate,
     DownloadResolver,
+    installable_candidates,
 )
 from obs_plugin_manager.errors import ArtifactDownloadError, DownloadResolutionError
 from obs_plugin_manager.models import Plugin, PluginDetails
@@ -95,7 +96,7 @@ def test_exclude_patterns_do_not_drop_plugins_with_source_in_their_name() -> Non
     assert [candidate.name for candidate in candidates] == ["svg-source-1.1.0-x86_64-linux-gnu.deb"]
 
 
-def test_linux_default_rules_select_rpm_but_not_appimage() -> None:
+def test_linux_default_rules_prioritize_rpm_and_keep_appimage_downloadable() -> None:
     release = {
         "assets": [
             {
@@ -121,6 +122,97 @@ def test_linux_default_rules_select_rpm_but_not_appimage() -> None:
     )
 
     assert [candidate.name for candidate in candidates] == ["plugin-linux-x64.rpm"]
+
+    appimage_only = DownloadResolver(
+        system="Linux",
+        architecture="x86_64",
+        json_fetcher=lambda url: {
+            "assets": [
+                {
+                    "name": "plugin-linux-x64.AppImage",
+                    "browser_download_url": "https://downloads.example/plugin.AppImage",
+                }
+            ]
+        },
+    ).resolve(
+        Plugin("42", "Example", "https://obsproject.com/resource/42"),
+        PluginDetails(source_url="https://github.com/example/plugin"),
+        DownloadRules.builtin(),
+    )
+    assert [candidate.name for candidate in appimage_only] == ["plugin-linux-x64.AppImage"]
+
+
+def test_installable_candidates_skip_native_installer_formats_only() -> None:
+    candidates = [
+        DownloadCandidate("plugin-windows-x64.zip", "https://example.test/a.zip", "release"),
+        DownloadCandidate("plugin-installer.exe", "https://example.test/a.exe", "release"),
+        DownloadCandidate("plugin-macos.dmg", "https://example.test/a.dmg", "release"),
+        DownloadCandidate("plugin-macos.pkg", "https://example.test/a.pkg", "release"),
+        DownloadCandidate("plugin-custom.bin", "https://example.test/a.bin", "release"),
+    ]
+
+    assert [candidate.name for candidate in installable_candidates(candidates)] == [
+        "plugin-windows-x64.zip",
+        "plugin-custom.bin",
+    ]
+
+
+def test_installable_resolution_prefers_archive_over_native_installer() -> None:
+    release = {
+        "assets": [
+            {
+                "name": "plugin-windows-setup.exe",
+                "browser_download_url": "https://downloads.example/plugin.exe",
+            },
+            {
+                "name": "plugin-windows-portable.zip",
+                "browser_download_url": "https://downloads.example/plugin.zip",
+            },
+        ]
+    }
+    resolver = DownloadResolver(
+        system="Windows",
+        architecture="x86_64",
+        json_fetcher=lambda url: release,
+        installable_only=True,
+    )
+
+    candidates = resolver.resolve(
+        Plugin("42", "Example", "https://obsproject.com/resource/42"),
+        PluginDetails(source_url="https://github.com/example/plugin"),
+        DownloadRules.builtin(),
+    )
+
+    assert [candidate.name for candidate in candidates] == ["plugin-windows-portable.zip"]
+
+
+def test_resolver_rejects_incompatible_target_and_architecture_metadata() -> None:
+    plugin = Plugin("42", "Flatpak Only Plugin", "https://obsproject.com/resource/42")
+    rules = _rules(
+        {
+            "42": {
+                "compatibility": {
+                    "architectures": ["aarch64"],
+                    "targets": ["flatpak"],
+                }
+            }
+        }
+    )
+    resolver = DownloadResolver(
+        system="Linux",
+        architecture="x86_64",
+        json_fetcher=lambda url: {
+            "assets": [
+                {
+                    "name": "plugin-linux-x86_64.zip",
+                    "browser_download_url": "https://downloads.example/plugin.zip",
+                }
+            ]
+        },
+    )
+
+    with pytest.raises(DownloadResolutionError, match="only targets Flatpak"):
+        resolver.resolve(plugin, PluginDetails(), rules)
 
 
 def test_legacy_upstream_rules_keep_new_linux_package_fallbacks() -> None:

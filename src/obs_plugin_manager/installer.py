@@ -167,8 +167,17 @@ def default_plugin_directory(system: str | None = None) -> Path:
     """Return OBS's standard plugin root, honoring an explicit OBS_PLUGINS_PATH."""
     host = system or platform.system()
     if host == "Linux":
+        custom_root = os.environ.get("OBS_PLUGINS_PATH")
+        if custom_root:
+            return Path(custom_root).expanduser()
+        data_home = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")
+        current_root = Path(data_home) / "obs-studio/plugins"
         config_home = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
-        return Path(config_home) / "obs-studio/plugins"
+        legacy_root = Path(config_home) / "obs-studio/plugins"
+        legacy_manifest = legacy_root / ".obs-plugin-manager.json"
+        if legacy_manifest.is_file():
+            return legacy_root
+        return current_root
     custom_root = os.environ.get("OBS_PLUGINS_PATH")
     if custom_root and host in {"Windows", "Darwin"}:
         return Path(custom_root).expanduser()
@@ -178,6 +187,22 @@ def default_plugin_directory(system: str | None = None) -> Path:
     if host == "Darwin":
         return Path.home() / "Library/Application Support/obs-studio/plugins"
     raise InstallError(f"OBS user plugin directory is unknown for platform {host!r}.")
+
+
+def default_linux_plugin_layout(plugin_root: Path, system: str | None = None) -> str:
+    """Choose OBS's current layout for standard/custom roots and preserve legacy roots."""
+    host = system or platform.system()
+    if host != "Linux":
+        return "legacy"
+    root = Path(os.path.abspath(Path(plugin_root).expanduser()))
+    custom_root = os.environ.get("OBS_PLUGINS_PATH")
+    if custom_root and root == Path(os.path.abspath(Path(custom_root).expanduser())):
+        return "current"
+    data_home = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")
+    current_root = Path(os.path.abspath(Path(data_home) / "obs-studio/plugins"))
+    if root == current_root:
+        return "current"
+    return "legacy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +287,7 @@ class PluginInstaller:
         clock: Callable[[], float] = time.time,
         manifest_path: Path | None = None,
         architecture: str | None = None,
+        linux_layout: str = "legacy",
     ) -> None:
         self.store = store
         self.plugin_root = Path(os.path.abspath(Path(plugin_root).expanduser()))
@@ -270,6 +296,9 @@ class PluginInstaller:
         )
         self.system = system or platform.system()
         self.architecture = architecture or platform.machine()
+        if linux_layout not in {"current", "legacy"}:
+            raise InstallError("Linux plugin layout must be 'current' or 'legacy'.")
+        self.linux_layout = linux_layout
         self.clock = clock
         self.transaction_journal = self.plugin_root / TRANSACTION_JOURNAL
         self.marker_root = self.plugin_root.parent / (
@@ -396,7 +425,8 @@ class PluginInstaller:
             package_hash == current.artifact_sha256
             and version == current.version
             and not modified_files
-            and _staged_module_directory(destination, self.system) == current.directory
+            and _staged_module_directory(destination, self.system, self.linux_layout)
+            == current.directory
         ):
             return current
         if modified_files and not force:
@@ -406,7 +436,11 @@ class PluginInstaller:
             )
 
         with self._prepared_plugin(archive) as (staged, module_directory):
-            installed_module_directory = _staged_module_directory(destination, self.system)
+            installed_module_directory = _staged_module_directory(
+                destination,
+                self.system,
+                self.linux_layout,
+            )
             self._validate_module_directory(module_directory)
             if module_directory != installed_module_directory:
                 raise InstallError(
@@ -1398,7 +1432,11 @@ class PluginInstaller:
                     _extract_package(Path(archive), extracted, self.architecture)
                     _reject_external_install_hooks(extracted)
                     module_directory = _build_plugin_layout(
-                        extracted, staged, self.system, self.architecture
+                        extracted,
+                        staged,
+                        self.system,
+                        self.architecture,
+                        self.linux_layout,
                     )
                 except InstallError:
                     raise
@@ -1837,7 +1875,11 @@ class PluginInstaller:
         return self.plugin_root / f"{prefix}{uuid4().hex}"
 
 
-def _staged_module_directory(staged: Path, system: str = "Linux") -> str:
+def _staged_module_directory(
+    staged: Path,
+    system: str = "Linux",
+    linux_layout: str = "legacy",
+) -> str:
     """Derive OBS's plugin directory from the prepared platform-specific module."""
     host = system.casefold()
     if host == "windows":
@@ -1861,7 +1903,7 @@ def _staged_module_directory(staged: Path, system: str = "Linux") -> str:
             )
         return expected_directory
 
-    module_directory = staged / "bin" / "64bit"
+    module_directory = staged if linux_layout == "current" else staged / "bin" / "64bit"
     if _is_link_or_reparse_point(module_directory) or not module_directory.is_dir():
         raise InstallError("Prepared plugin has no safe Linux module directory.")
 
@@ -2800,6 +2842,23 @@ def _copy_tree(source: Path, destination: Path) -> None:
         shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=False)
 
 
+def _copy_tree_without_root_data(source: Path, destination: Path) -> None:
+    if source.is_dir():
+
+        def ignore_root_data(directory: str, names: list[str]) -> list[str]:
+            if Path(directory) == source:
+                return [name for name in names if name.casefold() == "data"]
+            return []
+
+        shutil.copytree(
+            source,
+            destination,
+            dirs_exist_ok=True,
+            symlinks=False,
+            ignore=ignore_root_data,
+        )
+
+
 def _validate_casefold_unique_paths(root: Path) -> None:
     seen: set[str] = set()
     for path in root.rglob("*"):
@@ -2860,6 +2919,9 @@ def _copy_legacy_plugin_data(
         {
             extracted / "usr/share/obs/obs-plugins",
             extracted / "usr/share/obs-studio/obs-plugins",
+            extracted / "usr/share/obs/obs-modules/plugins",
+            extracted / "usr/share/obs-studio/obs-modules/plugins",
+            extracted / "share/obs/obs-modules/plugins",
         }
     )
 
@@ -2868,7 +2930,7 @@ def _copy_legacy_plugin_data(
     for data_root in data_roots:
         if data_root.name.casefold() == "data":
             plugin_parents = [parent for parent in _directories_named(data_root, "obs-plugins")]
-        elif data_root.name.casefold() == "obs-plugins":
+        elif data_root.name.casefold() in {"obs-plugins", "plugins"}:
             plugin_parents = [data_root] if data_root.is_dir() else []
         else:
             continue
@@ -2903,6 +2965,7 @@ def _build_plugin_layout(
     destination: Path,
     system: str,
     host_architecture: str | None = None,
+    linux_layout: str = "legacy",
 ) -> str:
     host = system.casefold()
     architecture = host_architecture or platform.machine()
@@ -3013,18 +3076,11 @@ def _build_plugin_layout(
     if not binaries:
         raise InstallError("Archive does not contain a Linux OBS plugin shared library (.so).")
 
-    for path in extracted.rglob("*"):
-        parts = [part.casefold() for part in path.relative_to(extracted).parts]
-        if any(
-            parts[index : index + 2] == ["obs-modules", "plugins"]
-            for index in range(len(parts) - 1)
-        ):
-            raise InstallError(
-                "The obs-modules/plugins layout is not supported by this Linux installer version."
-            )
-
     direct_bins: set[Path] = set()
-    obs_bins: set[Path] = set()
+    legacy_bins: set[Path] = set()
+    current_bins: set[Path] = set()
+    named_plugin_bins: set[Path] = set()
+    root_bins: set[Path] = set()
     for binary in binaries:
         parts = binary.relative_to(extracted).parts
         for index, part in enumerate(parts[:-2]):
@@ -3032,26 +3088,62 @@ def _build_plugin_layout(
                 "64bit",
                 "x86_64",
                 "amd64",
+                "aarch64",
+                "arm64",
             }:
                 direct_bins.add(binary.parents[len(parts) - index - 2])
                 break
         else:
-            if binary.parent.name.casefold() in {
+            folded_parts = [part.casefold() for part in parts]
+            module_paths = [
+                index
+                for index in range(len(folded_parts) - 1)
+                if folded_parts[index : index + 2] == ["obs-modules", "plugins"]
+            ]
+            if module_paths:
+                module_index = module_paths[-1]
+                module_root = extracted.joinpath(*parts[: module_index + 2])
+                if (
+                    binary.parent != module_root
+                    and binary.parent.name.casefold() == binary.stem.casefold()
+                ):
+                    current_bins.add(binary.parent)
+                else:
+                    current_bins.add(module_root)
+            elif binary.parent.name.casefold() in {
                 "64bit",
                 "x86_64",
                 "amd64",
                 "obs-plugins",
             }:
-                obs_bins.add(binary.parent)
+                legacy_bins.add(binary.parent)
+            elif binary.parent.name.casefold() == binary.stem.casefold():
+                named_plugin_bins.add(binary.parent)
+            elif binary.parent == extracted:
+                root_bins.add(extracted)
 
-    if sum(bool(layout) for layout in (direct_bins, obs_bins)) > 1:
+    layouts = (direct_bins, legacy_bins, current_bins, named_plugin_bins, root_bins)
+    if sum(bool(layout) for layout in layouts) > 1:
+        raise InstallError("Archive contains more than one Linux plugin layout.")
+    has_current_module_path = False
+    for path in extracted.rglob("*"):
+        parts = [part.casefold() for part in path.relative_to(extracted).parts]
+        if any(
+            parts[index : index + 2] == ["obs-modules", "plugins"]
+            for index in range(len(parts) - 1)
+        ):
+            has_current_module_path = True
+            break
+    if has_current_module_path and not current_bins and (direct_bins or legacy_bins):
         raise InstallError("Archive contains more than one Linux plugin layout.")
 
     if direct_bins:
         if len(direct_bins) != 1:
             raise InstallError("Archive contains multiple Linux plugin layouts.")
         bin_root = next(iter(direct_bins))
-        if not any((bin_root / name).is_dir() for name in ("64bit", "x86_64", "amd64")):
+        if not any(
+            (bin_root / name).is_dir() for name in ("64bit", "x86_64", "amd64", "aarch64", "arm64")
+        ):
             raise InstallError("Archive does not contain a supported 64-bit Linux plugin layout.")
         selected_binaries = [
             binary for binary in binaries if binary == bin_root or bin_root in binary.parents
@@ -3060,34 +3152,78 @@ def _build_plugin_layout(
             binary.parent
             for binary in selected_binaries
             if binary.parent.parent == bin_root
-            and binary.parent.name.casefold() in {"64bit", "x86_64", "amd64"}
+            and binary.parent.name.casefold() in {"64bit", "x86_64", "amd64", "aarch64", "arm64"}
         }
         primary_binary = _primary_linux_plugin_binary(selected_binaries, primary_directories)
         _validate_linux_plugin_binaries(selected_binaries, architecture)
-        destination.mkdir(parents=True, exist_ok=True)
-        # OBS 33's legacy loader uses bin/64bit. Normalize package aliases such
-        # as bin/x86_64 and bin/amd64 instead of copying an undiscoverable path.
-        _copy_tree(primary_binary.parent, destination / "bin" / "64bit")
+        source_binary_dir = primary_binary.parent
         binary_root = bin_root
         direct_data_root = bin_root.parent / "data"
-    elif obs_bins:
-        if len(obs_bins) != 1:
+    elif legacy_bins:
+        if len(legacy_bins) != 1:
             raise InstallError("Archive contains multiple Linux plugin binary directories.")
-        binary_dir = next(iter(obs_bins))
+        binary_dir = next(iter(legacy_bins))
         selected_binaries = [
             binary for binary in binaries if binary == binary_dir or binary_dir in binary.parents
         ]
         primary_binary = _primary_linux_plugin_binary(selected_binaries, {binary_dir})
         _validate_linux_plugin_binaries(selected_binaries, architecture)
-        destination.mkdir(parents=True, exist_ok=True)
-        _copy_tree(binary_dir, destination / "bin" / "64bit")
+        source_binary_dir = binary_dir
         binary_root = binary_dir
         direct_data_root = None
+    elif current_bins:
+        if len(current_bins) != 1:
+            raise InstallError("Archive contains multiple Linux plugin binary directories.")
+        binary_dir = next(iter(current_bins))
+        selected_binaries = [
+            binary for binary in binaries if binary == binary_dir or binary_dir in binary.parents
+        ]
+        primary_binary = _primary_linux_plugin_binary(selected_binaries, {binary_dir})
+        _validate_linux_plugin_binaries(selected_binaries, architecture)
+        source_binary_dir = binary_dir
+        binary_root = binary_dir
+        direct_data_root = (
+            binary_dir / "data"
+            if binary_dir.name.casefold() == primary_binary.stem.casefold()
+            else None
+        )
+    elif named_plugin_bins:
+        if len(named_plugin_bins) != 1:
+            raise InstallError("Archive contains multiple Linux plugin directories.")
+        source_binary_dir = next(iter(named_plugin_bins))
+        selected_binaries = [
+            binary
+            for binary in binaries
+            if binary == source_binary_dir or source_binary_dir in binary.parents
+        ]
+        primary_binary = _primary_linux_plugin_binary(selected_binaries, {source_binary_dir})
+        _validate_linux_plugin_binaries(selected_binaries, architecture)
+        binary_root = source_binary_dir
+        direct_data_root = source_binary_dir / "data"
+    elif root_bins:
+        selected_binaries = [binary for binary in binaries if binary.parent == extracted]
+        primary_binary = _primary_linux_plugin_binary(selected_binaries, {extracted})
+        _validate_linux_plugin_binaries(selected_binaries, architecture)
+        source_binary_dir = extracted
+        binary_root = extracted
+        direct_data_root = extracted / "data"
     else:
         raise InstallError(
-            "Could not identify a supported legacy OBS plugin layout; "
-            "expected bin/64bit or obs-plugins."
+            "Could not identify a supported OBS plugin layout; expected a plugin directory, "
+            "bin/64bit, obs-plugins, or obs-modules/plugins."
         )
+
+    destination.mkdir(parents=True, exist_ok=True)
+    if source_binary_dir == extracted:
+        for binary in selected_binaries:
+            shutil.copy2(binary, destination / binary.name)
+    elif linux_layout == "current":
+        _copy_tree(source_binary_dir, destination)
+    elif direct_data_root == source_binary_dir / "data":
+        _copy_tree_without_root_data(source_binary_dir, destination / "bin" / "64bit")
+    else:
+        # OBS's legacy loader requires bin/64bit even for source package aliases.
+        _copy_tree(source_binary_dir, destination / "bin" / "64bit")
 
     _copy_legacy_plugin_data(
         extracted,
@@ -3096,9 +3232,7 @@ def _build_plugin_layout(
         binary_root,
         direct_data_root,
     )
-    if not any(
-        path.is_file() and _is_linux_plugin_binary(path)
-        for path in (destination / "bin").rglob("*")
-    ):
+    module_root = destination if linux_layout == "current" else destination / "bin"
+    if not any(path.is_file() and _is_linux_plugin_binary(path) for path in module_root.rglob("*")):
         raise InstallError("Prepared plugin directory does not contain a Linux shared library.")
     return primary_binary.name[:-3]

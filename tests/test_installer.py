@@ -466,7 +466,7 @@ def test_install_rejects_new_obs_modules_data_beside_legacy_binary(tmp_path: Pat
     plugin_root = tmp_path / "plugins"
     installer = PluginInstaller(CatalogStore(tmp_path / "config.json"), plugin_root)
 
-    with pytest.raises(InstallError, match="obs-modules/plugins layout"):
+    with pytest.raises(InstallError, match="more than one Linux plugin layout"):
         installer.install(Plugin("42", "Test Plugin", ""), package)
 
     assert list(plugin_root.iterdir()) == []
@@ -631,27 +631,148 @@ def test_install_rejects_unsupported_linux_host_architecture(tmp_path: Path) -> 
     assert list(plugin_root.iterdir()) == []
 
 
-def test_install_rejects_new_obs_modules_plugin_layout(tmp_path: Path) -> None:
+def test_install_normalizes_new_obs_modules_plugin_layout(tmp_path: Path) -> None:
     from obs_plugin_manager.installer import PluginInstaller
 
     package = tmp_path / "obs-modules-plugin.tar.gz"
     with tarfile.open(package, "w:gz") as archive:
-        binary = _elf_fixture(62)
-        entry = tarfile.TarInfo("usr/lib/obs/obs-modules/plugins/svg-source.so")
-        entry.size = len(binary)
-        archive.addfile(entry, io.BytesIO(binary))
+        files = {
+            "usr/lib/obs/obs-modules/plugins/svg-source.so": _host_elf_fixture(),
+            "usr/share/obs/obs-modules/plugins/svg-source/locale/en-US.ini": (
+                b"[Plugin]\nName=SVG\n"
+            ),
+        }
+        for name, content in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(content)
+            archive.addfile(entry, io.BytesIO(content))
     plugin_root = tmp_path / "plugins"
     installer = PluginInstaller(
         CatalogStore(tmp_path / "config.json"),
         plugin_root,
         system="Linux",
         architecture="x86_64",
+        linux_layout="current",
     )
 
-    with pytest.raises(InstallError, match="obs-modules/plugins layout is not supported"):
-        installer.install(Plugin("42", "SVG Source", ""), package)
+    record = installer.install(Plugin("42", "SVG Source", ""), package)
 
-    assert list(plugin_root.iterdir()) == []
+    module = plugin_root / record.directory
+    assert (module / "svg-source.so").is_file()
+    assert not (module / "bin/64bit").exists()
+    assert (module / "data/locale/en-US.ini").read_bytes() == b"[Plugin]\nName=SVG\n"
+
+
+def test_install_normalizes_nested_obs_modules_plugin_layout(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    package = tmp_path / "nested-obs-modules-plugin.tar.gz"
+    with tarfile.open(package, "w:gz") as archive:
+        files = {
+            "usr/lib/obs/obs-modules/plugins/test-plugin/test-plugin.so": _host_elf_fixture(),
+            "usr/share/obs/obs-modules/plugins/test-plugin/locale/en-US.ini": b"[Plugin]\n",
+        }
+        for name, content in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(content)
+            archive.addfile(entry, io.BytesIO(content))
+    plugin_root = tmp_path / "plugins"
+    installer = PluginInstaller(
+        CatalogStore(tmp_path / "config.json"),
+        plugin_root,
+        system="Linux",
+        architecture="x86_64",
+        linux_layout="current",
+    )
+
+    record = installer.install(Plugin("42", "Test Plugin", ""), package)
+
+    module = plugin_root / record.directory
+    assert (module / "test-plugin.so").is_file()
+    assert (module / "data/locale/en-US.ini").read_bytes() == b"[Plugin]\n"
+
+
+def test_install_normalizes_legacy_linux_archive_to_current_layout(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    package = tmp_path / "legacy-plugin.tar.gz"
+    _make_plugin_tarball(package, module_name="test-plugin")
+    plugin_root = tmp_path / "plugins"
+    installer = PluginInstaller(
+        CatalogStore(tmp_path / "config.json"),
+        plugin_root,
+        system="Linux",
+        architecture="x86_64",
+        linux_layout="current",
+    )
+
+    record = installer.install(Plugin("42", "Test Plugin", ""), package)
+
+    module = plugin_root / record.directory
+    assert (module / "test-plugin.so").is_file()
+    assert not (module / "bin/64bit").exists()
+    assert (module / "data/locale/en-US.ini").is_file()
+
+
+def test_install_normalizes_current_linux_plugin_archive(tmp_path: Path) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    package = tmp_path / "current-plugin.tar.gz"
+    with tarfile.open(package, "w:gz") as archive:
+        files = {
+            "test-plugin/test-plugin.so": _host_elf_fixture(),
+            "test-plugin/data/locale/en-US.ini": b"[Plugin]\nName=Test\n",
+        }
+        for name, content in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(content)
+            archive.addfile(entry, io.BytesIO(content))
+    plugin_root = tmp_path / "plugins"
+    installer = PluginInstaller(
+        CatalogStore(tmp_path / "config.json"),
+        plugin_root,
+        system="Linux",
+        architecture="x86_64",
+        linux_layout="current",
+    )
+
+    record = installer.install(Plugin("42", "Test Plugin", ""), package)
+
+    module = plugin_root / record.directory
+    assert (module / "test-plugin.so").is_file()
+    assert (module / "data/locale/en-US.ini").read_bytes() == b"[Plugin]\nName=Test\n"
+
+
+def test_install_normalizes_current_archive_to_legacy_layout_without_nested_data(
+    tmp_path: Path,
+) -> None:
+    from obs_plugin_manager.installer import PluginInstaller
+
+    package = tmp_path / "current-plugin-legacy-target.tar.gz"
+    with tarfile.open(package, "w:gz") as archive:
+        files = {
+            "test-plugin/test-plugin.so": _host_elf_fixture(),
+            "test-plugin/data/locale/en-US.ini": b"[Plugin]\nName=Test\n",
+        }
+        for name, content in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(content)
+            archive.addfile(entry, io.BytesIO(content))
+    plugin_root = tmp_path / "plugins"
+    installer = PluginInstaller(
+        CatalogStore(tmp_path / "config.json"),
+        plugin_root,
+        system="Linux",
+        architecture="x86_64",
+        linux_layout="legacy",
+    )
+
+    record = installer.install(Plugin("42", "Test Plugin", ""), package)
+
+    module = plugin_root / record.directory
+    assert (module / "bin/64bit/test-plugin.so").is_file()
+    assert (module / "data/locale/en-US.ini").read_bytes() == b"[Plugin]\nName=Test\n"
+    assert not (module / "bin/64bit/data").exists()
 
 
 def test_install_validates_nested_libraries_in_legacy_layout(tmp_path: Path) -> None:
