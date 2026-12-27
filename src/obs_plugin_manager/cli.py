@@ -103,6 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PLUGIN_ID_OR_NAME",
         help="OBS forum resource ID or plugin name",
     )
+    _add_target_option(download_parser)
     download_parser.add_argument(
         "--asset",
         help="select an exact asset name or filename glob if resolution finds several",
@@ -128,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PLUGIN_ID_NAME_OR_REPOSITORY",
         help="OBS forum resource ID/name or HTTPS public GitHub repository URL",
     )
+    _add_target_option(install_parser)
     install_parser.add_argument(
         "--name",
         help="display name when installing directly from a repository URL",
@@ -174,6 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     install_archive_parser.add_argument(
         "archive", type=Path, help="path to a supported plugin archive"
     )
+    _add_target_option(install_archive_parser)
     install_archive_parser.add_argument("--name", required=True, help="plugin name to track")
     install_archive_parser.add_argument(
         "--plugin-id",
@@ -214,6 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PLUGIN_ID_OR_NAME",
         help="OBS forum ID/name or installed repository ID (default: update all)",
     )
+    _add_target_option(update_parser)
     update_parser.add_argument(
         "--asset",
         help="select an exact artifact name or filename glob when several match",
@@ -258,6 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
         "installed",
         help="list plugins tracked by OBS Plugin Manager",
     )
+    _add_target_option(installed_parser)
     installed_parser.add_argument(
         "--plugin-dir",
         type=Path,
@@ -281,6 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PLUGIN_ID_OR_NAME",
         help="OBS forum resource ID or installed plugin name",
     )
+    _add_target_option(uninstall_parser)
     uninstall_parser.add_argument(
         "--plugin-dir",
         type=Path,
@@ -356,6 +362,15 @@ def _add_plugin_layout_option(parser: argparse.ArgumentParser) -> None:
         choices=("auto", "current", "legacy"),
         default=argparse.SUPPRESS,
         help="Linux OBS plugin tree layout (default: detect the OBS root)",
+    )
+
+
+def _add_target_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--target",
+        choices=("native", "flatpak"),
+        default="native",
+        help="OBS installation target (default: native; flatpak uses the Flatpak user config)",
     )
 
 
@@ -465,7 +480,12 @@ def main(
             selected_plugin = _select_catalog_plugin(args.plugin, service, args.refresh)
             if selected_plugin is None:
                 return 1
-            rules_repository, download_service = _make_download_service(store, forum, args.timeout)
+            rules_repository, download_service = _make_download_service(
+                store,
+                forum,
+                args.timeout,
+                target=args.target,
+            )
             plugin, candidates = download_service.resolve(
                 selected_plugin.plugin_id,
                 force_refresh_rules=args.refresh_rules,
@@ -824,7 +844,8 @@ def _repository_plugin(repository_url: str, name: str | None = None) -> tuple[Pl
 
 
 def _make_installer(store: CatalogStore, args: argparse.Namespace) -> PluginInstaller:
-    plugin_root = args.plugin_dir or default_plugin_directory()
+    target = getattr(args, "target", "native")
+    plugin_root = args.plugin_dir or default_plugin_directory(target=target)
     linux_layout = getattr(args, "plugin_layout", "auto")
     if linux_layout == "auto":
         linux_layout = default_linux_plugin_layout(plugin_root)
@@ -847,13 +868,18 @@ def _make_download_service(
     timeout: float,
     *,
     installable_only: bool = False,
+    target: str = "native",
 ) -> tuple[DownloadRulesRepository, PluginDownloadService]:
     rules_repository = DownloadRulesRepository(store, timeout=timeout)
     download_service = PluginDownloadService(
         store,
         forum,
         rules_repository,
-        resolver=DownloadResolver(timeout=timeout, installable_only=installable_only),
+        resolver=DownloadResolver(
+            timeout=timeout,
+            target=target,
+            installable_only=installable_only,
+        ),
         downloader=ArtifactDownloader(timeout=timeout),
     )
     return rules_repository, download_service
@@ -883,6 +909,7 @@ def _install_or_update(
         forum,
         args.timeout,
         installable_only=True,
+        target=args.target,
     )
     resolved_plugin, details, candidates = download_service.resolve_with_details(
         plugin.plugin_id,
@@ -971,6 +998,7 @@ def _install_from_repository(
         forum,
         args.timeout,
         installable_only=True,
+        target=args.target,
     )
     candidates = download_service.resolve_source(
         plugin,

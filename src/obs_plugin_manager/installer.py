@@ -163,13 +163,19 @@ def _safe_windows_component(value: str) -> bool:
     return device_name not in _WINDOWS_RESERVED_COMPONENTS
 
 
-def default_plugin_directory(system: str | None = None) -> Path:
-    """Return OBS's standard plugin root, honoring an explicit OBS_PLUGINS_PATH."""
+def default_plugin_directory(system: str | None = None, target: str = "native") -> Path:
+    """Return the selected OBS plugin root, honoring an explicit OBS_PLUGINS_PATH."""
     host = system or platform.system()
+    if target not in {"native", "flatpak"}:
+        raise InstallError(f"Unknown OBS plugin target {target!r}; use native or flatpak.")
+    if target == "flatpak" and host != "Linux":
+        raise InstallError("The Flatpak OBS plugin target is only available on Linux.")
     if host == "Linux":
         custom_root = os.environ.get("OBS_PLUGINS_PATH")
         if custom_root:
             return Path(custom_root).expanduser()
+        if target == "flatpak":
+            return Path.home() / ".var/app/com.obsproject.Studio/data/obs-studio/plugins"
         data_home = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")
         current_root = Path(data_home) / "obs-studio/plugins"
         config_home = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
@@ -201,6 +207,9 @@ def default_linux_plugin_layout(plugin_root: Path, system: str | None = None) ->
     data_home = os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")
     current_root = Path(os.path.abspath(Path(data_home) / "obs-studio/plugins"))
     if root == current_root:
+        return "current"
+    flatpak_root = Path.home() / ".var/app/com.obsproject.Studio/data/obs-studio/plugins"
+    if root == Path(os.path.abspath(flatpak_root)):
         return "current"
     return "legacy"
 

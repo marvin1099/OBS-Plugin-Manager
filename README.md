@@ -110,6 +110,13 @@ links, and special files in supported archives are rejected rather than material
   `--plugin-layout current|legacy` to override the selected tree layout. ELF headers and RPM
   architecture metadata are checked without executing the binary. Flatpak extensions are not
   installed into this native plugin tree.
+- **Flatpak OBS on Linux:** pass `--target flatpak` to install and manage an archive build in
+  `~/.var/app/com.obsproject.Studio/data/obs-studio/plugins`, OBS 33's current Flatpak plugin
+  directory. The target has its own ownership manifest, so use `--target flatpak` for `installed`,
+  `update`, and `uninstall` too. A release
+  asset with `flatpak` in its filename is preferred; use `--asset` when a publisher uses another
+  naming scheme. This supports regular plugin ZIP/TAR archives built for Flatpak OBS, not
+  `.flatpak` or `.flatpakref` installers.
 - **Windows:** installs the OBS 33 layout
   `%PROGRAMDATA%\obs-studio\plugins\<name>\<name>.dll` with its `data` directory. Set
   `OBS_PLUGINS_PATH` to use another plugin root. The default is shared and may require write
@@ -194,7 +201,30 @@ uv run obs-plugin-manager flatpak-extensions Move --remote flathub --scope user
 
 Discovery only runs `flatpak remote-ls` for the selected remote and system/user scope. Choose the
 listed ref matching the OBS Flatpak's architecture and branch, then install it manually with
-Flatpak. A native Linux `.so` is not assumed to be compatible with the Flatpak runtime.
+Flatpak. This is separate from `--target flatpak`, which manages ordinary plugin archives copied to
+the Flatpak OBS user configuration. A native Linux `.so` is not assumed to be compatible with the
+Flatpak runtime.
+
+For archive-distributed Flatpak builds, preview and install the Flatpak-target asset:
+
+```bash
+obs-plugin-manager install "Example Plugin" --target flatpak --dry-run
+obs-plugin-manager install "Example Plugin" --target flatpak
+obs-plugin-manager installed --target flatpak
+obs-plugin-manager update "Example Plugin" --target flatpak
+obs-plugin-manager uninstall "Example Plugin" --target flatpak
+```
+
+The target root can be overridden with `--plugin-dir`. If a GitHub release has both native and
+Flatpak assets, the manager prefers the asset whose filename contains `flatpak` for this target and
+excludes it from native installs. `--asset` selects an exact asset when names are ambiguous. OBS
+loads third-party plugin code from this directory; the manager validates and installs archives but
+does not execute plugin code.
+
+OBS 33 also supports the older Flatpak config-folder location. To target that legacy location, pass
+`--plugin-dir ~/.var/app/com.obsproject.Studio/config/obs-studio/plugins --plugin-layout legacy`.
+Archive installs do not change Flatpak sandbox permissions; plugins that need additional permissions
+may still require a Flatpak extension or an explicit Flatpak override.
 
 Install ownership is stored separately from the catalog in
 `<plugin directory>/.obs-plugin-manager.json` (override with `--state-file`). Older ownership

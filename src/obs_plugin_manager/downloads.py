@@ -210,6 +210,22 @@ class DownloadResolver:
         self.target = target
         self.installable_only = installable_only
 
+    @staticmethod
+    def _is_flatpak_candidate(candidate: DownloadCandidate) -> bool:
+        return bool(re.search(r"(?:^|[._-])flatpak(?:$|[._-])", candidate.name.casefold()))
+
+    def _for_target(self, candidates: Sequence[DownloadCandidate]) -> list[DownloadCandidate]:
+        flatpak_candidates = [
+            candidate for candidate in candidates if self._is_flatpak_candidate(candidate)
+        ]
+        if self.target == "flatpak":
+            return flatpak_candidates or list(candidates)
+        if flatpak_candidates:
+            return [
+                candidate for candidate in candidates if not self._is_flatpak_candidate(candidate)
+            ]
+        return list(candidates)
+
     def resolve(
         self,
         plugin: Plugin,
@@ -230,7 +246,7 @@ class DownloadResolver:
             supported = " and ".join(str(item).capitalize() for item in targets)
             raise DownloadResolutionError(
                 f"{plugin.title or plugin.plugin_id} only targets {supported}; "
-                "native package installation cannot use that release."
+                f"{self.target} installation cannot use that release."
             )
         architectures = compatibility.get("architectures", [])
         if architectures:
@@ -300,21 +316,25 @@ class DownloadResolver:
                     )
                 )
             if resolved_candidates:
+                target_candidates = self._for_target(resolved_candidates)
                 if self.installable_only:
-                    installable = installable_candidates(resolved_candidates)
-                    return installable or resolved_candidates
-                return resolved_candidates
+                    installable = installable_candidates(target_candidates)
+                    return installable or target_candidates
+                return target_candidates
 
         if effective.get("download_url"):
             direct_url = self._expand_url(download_url, plugin, source_url)
-            return [
-                DownloadCandidate(
-                    name=_filename_from_url(direct_url) or f"plugin-{plugin.plugin_id}.download",
-                    url=direct_url,
-                    source="plugin-specific rule",
-                    sha256=effective.get("download_sha256"),
-                )
-            ]
+            return self._for_target(
+                [
+                    DownloadCandidate(
+                        name=_filename_from_url(direct_url)
+                        or f"plugin-{plugin.plugin_id}.download",
+                        url=direct_url,
+                        source="plugin-specific rule",
+                        sha256=effective.get("download_sha256"),
+                    )
+                ]
+            )
 
         provider = str(effective.get("provider", "auto")).casefold()
         if provider == "auto":
@@ -335,15 +355,17 @@ class DownloadResolver:
         if provider in {"direct", "direct-download"}:
             direct_url = download_url
             if direct_url:
-                return [
-                    DownloadCandidate(
-                        name=_filename_from_url(direct_url)
-                        or f"plugin-{plugin.plugin_id}.download",
-                        url=direct_url,
-                        source="OBS resource download link",
-                        sha256=effective.get("download_sha256"),
-                    )
-                ]
+                return self._for_target(
+                    [
+                        DownloadCandidate(
+                            name=_filename_from_url(direct_url)
+                            or f"plugin-{plugin.plugin_id}.download",
+                            url=direct_url,
+                            source="OBS resource download link",
+                            sha256=effective.get("download_sha256"),
+                        )
+                    ]
+                )
 
         raise DownloadResolutionError(
             f"No download source was found for {plugin.title or plugin.plugin_id}. "
@@ -420,6 +442,7 @@ class DownloadResolver:
         candidates: Sequence[DownloadCandidate],
         rules: Mapping[str, Any],
     ) -> list[DownloadCandidate]:
+        candidates = self._for_target(candidates)
         patterns = _patterns_for(
             rules,
             "asset_patterns",
@@ -490,6 +513,7 @@ class DownloadResolver:
                 )
             )
 
+        candidates = self._for_target(candidates)
         patterns = _patterns_for(
             rules,
             "repository_file_patterns",

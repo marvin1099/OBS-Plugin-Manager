@@ -340,6 +340,57 @@ def test_local_archive_install_update_and_uninstall_are_manager_tracked(
     assert InstallManifestStore(plugin_root / ".obs-plugin-manager.json").load() == {}
 
 
+def test_flatpak_target_installs_tracks_and_uninstalls_in_flatpak_user_data(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("OBS_PLUGINS_PATH", raising=False)
+    config_path = tmp_path / "manager.json"
+    archive = tmp_path / "flatpak-plugin.zip"
+    archive.write_bytes(_plugin_package(b"flatpak plugin"))
+    plugin_root = tmp_path / ".var/app/com.obsproject.Studio/data/obs-studio/plugins"
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "install-archive",
+                str(archive),
+                "--name",
+                "Flatpak Plugin",
+                "--target",
+                "flatpak",
+            ]
+        )
+        == 0
+    )
+    assert (plugin_root / "example-plugin/example-plugin.so").read_bytes() == (
+        _plugin_library(b"flatpak plugin")
+    )
+    assert "Location: " + str(plugin_root / "example-plugin") in capsys.readouterr().out
+
+    assert main(["--config", str(config_path), "installed", "--target", "flatpak"]) == 0
+    assert "Flatpak Plugin unknown version (ID: local-flatpak-plugin)" in capsys.readouterr().out
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "uninstall",
+                "Flatpak Plugin",
+                "--target",
+                "flatpak",
+            ]
+        )
+        == 0
+    )
+    assert not (plugin_root / "example-plugin").exists()
+
+
 def test_local_archive_requires_a_local_plugin_id(tmp_path: Path, capsys) -> None:
     result = main(
         [
@@ -500,6 +551,73 @@ def test_install_github_repository_tracks_source_and_updates_from_latest_release
     )
     assert manifest.load()[plugin_id]["version"] == "v3.0"
     assert "Compatibility status: no OBS compatibility metadata" in capsys.readouterr().err
+
+
+def test_repository_install_with_flatpak_target_chooses_flatpak_release_asset(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import obs_plugin_manager.downloads as downloads
+
+    config_path = tmp_path / "manager.json"
+    plugin_root = tmp_path / "flatpak-plugins"
+    rules_path = tmp_path / "rules.json"
+    rules_path.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+    CatalogStore(config_path).set_settings({"download_rules_url": str(rules_path)})
+    release = {
+        "tag_name": "v1.0",
+        "assets": [
+            {
+                "name": "example-linux-x64.tar.gz",
+                "browser_download_url": "https://downloads.example/native.tar.gz",
+            },
+            {
+                "name": "example-flatpak-linux-x64.tar.gz",
+                "browser_download_url": "https://downloads.example/flatpak.tar.gz",
+            },
+        ],
+    }
+
+    monkeypatch.setattr(downloads, "_fetch_json", lambda url, timeout: release)
+    monkeypatch.setattr(
+        downloads,
+        "urlopen",
+        lambda request, timeout: FakeDownloadResponse(
+            _plugin_package(b"flatpak release"),
+            request.full_url,
+        ),
+    )
+
+    class NoCatalogForum:
+        def fetch_catalog(self):
+            raise AssertionError("repository installation must not refresh the OBS catalog")
+
+        def fetch_plugin_details(self, plugin):
+            raise AssertionError("repository installation has no OBS resource page")
+
+    assert (
+        main(
+            [
+                "--config",
+                str(config_path),
+                "install",
+                "https://github.com/example/plugin",
+                "--target",
+                "flatpak",
+                "--plugin-dir",
+                str(plugin_root),
+            ],
+            forum_client=NoCatalogForum(),
+        )
+        == 0
+    )
+
+    records = InstallManifestStore(plugin_root / ".obs-plugin-manager.json").load()
+    record = next(iter(records.values()))
+    assert record["artifact_name"] == "example-flatpak-linux-x64.tar.gz"
+    assert (
+        plugin_root / record["directory"] / "bin/64bit/example-plugin.so"
+    ).read_bytes() == _plugin_library(b"flatpak release")
 
 
 def test_install_rejects_unsafe_github_repository_urls(tmp_path: Path, capsys) -> None:

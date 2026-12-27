@@ -1,5 +1,12 @@
 # Release notes
 
+## Unreleased
+
+- Add a managed Flatpak OBS target for archive-distributed plugins, with a separate ownership
+  manifest and install root under the OBS Flatpak user's data directory.
+- Let release resolution prefer assets marked `flatpak` for the Flatpak target and keep those
+  assets out of native installs.
+
 ## v0.4.0
 
 - Use OBS's current Linux per-user plugin root by default while keeping manager-tracked legacy roots

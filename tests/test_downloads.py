@@ -215,6 +215,50 @@ def test_resolver_rejects_incompatible_target_and_architecture_metadata() -> Non
         resolver.resolve(plugin, PluginDetails(), rules)
 
 
+def test_resolver_selects_flatpak_release_asset_only_for_flatpak_target() -> None:
+    release = {
+        "assets": [
+            {
+                "name": "example-linux-x86_64.zip",
+                "browser_download_url": "https://downloads.example/native.zip",
+            },
+            {
+                "name": "example-linux-flatpak-x86_64.zip",
+                "browser_download_url": "https://downloads.example/flatpak.zip",
+            },
+        ]
+    }
+    rules = _rules(
+        {
+            "42": {
+                "asset_patterns": {"linux": ["*.zip"]},
+                "compatibility": {"targets": ["native", "flatpak"]},
+            }
+        }
+    )
+    plugin = Plugin("42", "Example", "https://obsproject.com/resource/42")
+    details = PluginDetails(source_url="https://github.com/example/plugin")
+
+    native_candidates = DownloadResolver(
+        system="Linux",
+        architecture="x86_64",
+        json_fetcher=lambda url: release,
+        installable_only=True,
+    ).resolve(plugin, details, rules)
+    flatpak_candidates = DownloadResolver(
+        system="Linux",
+        architecture="x86_64",
+        json_fetcher=lambda url: release,
+        target="flatpak",
+        installable_only=True,
+    ).resolve(plugin, details, rules)
+
+    assert [candidate.name for candidate in native_candidates] == ["example-linux-x86_64.zip"]
+    assert [candidate.name for candidate in flatpak_candidates] == [
+        "example-linux-flatpak-x86_64.zip"
+    ]
+
+
 def test_legacy_upstream_rules_keep_new_linux_package_fallbacks() -> None:
     resolver = DownloadResolver(system="Linux", architecture="x86_64")
     rules = DownloadRules.from_mapping(

@@ -12,6 +12,34 @@ def test_default_linux_plugin_directory_uses_xdg_data_home(monkeypatch, tmp_path
     assert default_plugin_directory("Linux") == data_home / "obs-studio/plugins"
 
 
+def test_default_linux_flatpak_target_uses_obs_flatpak_data(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("OBS_PLUGINS_PATH", raising=False)
+
+    plugin_root = default_plugin_directory("Linux", target="flatpak")
+    assert plugin_root == (tmp_path / ".var/app/com.obsproject.Studio/data/obs-studio/plugins")
+    assert default_linux_plugin_layout(plugin_root, "Linux") == "current"
+
+
+def test_flatpak_target_respects_explicit_plugin_path(monkeypatch, tmp_path: Path) -> None:
+    plugin_path = tmp_path / "custom-flatpak-plugins"
+    monkeypatch.setenv("OBS_PLUGINS_PATH", str(plugin_path))
+
+    assert default_plugin_directory("Linux", target="flatpak") == plugin_path
+
+
+def test_flatpak_target_is_linux_only() -> None:
+    import pytest
+
+    from obs_plugin_manager.errors import InstallError
+
+    with pytest.raises(InstallError, match="only available on Linux"):
+        default_plugin_directory("Windows", target="flatpak")
+
+
 def test_default_linux_plugin_directory_falls_back_to_xdg_data_home_when_empty(
     monkeypatch,
     tmp_path: Path,
